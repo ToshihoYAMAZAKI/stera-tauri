@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useMemo } from "react";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -11,7 +11,7 @@ setWorkerUrl(workerUrl);
 import proj4 from "proj4";
 import type { FeatureCollection, Geometry, Position } from "geojson";
 import { logger } from "./utils/logger";
-import { Layer } from "leaflet";
+import { invoke } from "@tauri-apps/api/core"; 
 
 // タブの種類を型定義
 type TabId = "building" | "rooftype" | "landuse" | "terrain";
@@ -28,7 +28,7 @@ const TABS: Tab[] = [
   { id: "terrain", label: "地形モデル" },
 ];
 
-// 1. 変換元（平面直角座標系）の定義をproj4に登録
+// 変換元（平面直角座標系）の定義をproj4に登録
 // 例: JGD2011 / 平面直角座標第9系 (EPSG:6677)
 proj4.defs([
   ['EPSG:6675',
@@ -36,6 +36,14 @@ proj4.defs([
   ['EPSG:6677',
   '+proj=tmerc +lat_0=36 +lon_0=139.8333333333333 +k=0.9999 +x_0=0 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs']
 ]);
+
+// Rust側の SplitResult と対応する型定義
+interface SplitResult {
+  futsuCount: number;
+  kenrouCount: number;
+  muhekishaCount: number;
+  skippedCount: number;
+}
 
 const handleInit = async () => {
   // ファイルを新規作成（既存リセット）して出力
@@ -63,6 +71,9 @@ function MainScreen() {
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
   const [selectedEpsg, setSelectedEpsg] = useState<string>('EPSG:6675');
   const [convertedGeoJson, setConvertedGeoJson] = useState<FeatureCollection | null>(null);
+  const [searchWord, setSearchWord] = useState<string>('');
+  const [counts, setCounts] = useState<SplitResult | null>(null);
+  const [isProcessing, setIsProcessing] = useState<boolean>(false);
 
   // 座標配列を再帰的に変換するヘルパー関数
   const transformCoordinates = (coords: any, sourceProj: string, targetProj: string): any => {
@@ -106,6 +117,27 @@ function MainScreen() {
       ...geojson,
       features: convertedFeatures,
     };
+  };
+
+  const handleSplit = async () => {
+    try {
+      if (!selectedFileName || typeof selectedFileName !== 'string') return;
+
+      setIsProcessing(true);
+      setStatus('Rustで処理中...');
+      setCounts(null);
+
+      const result = await invoke<SplitResult>('split_geojson', {
+        filePath: selectedFileName,
+      });
+
+      setCounts(result);
+      setStatus('分割が完了しました！');
+    } catch (error) {
+      setStatus(`エラー: ${String(error)}`);
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   const handleSelectMap = async () => {
@@ -179,6 +211,7 @@ function MainScreen() {
         console.error("ウインドウ作成エラー:", e);
         setStatus("別画面の作成に失敗しました");
       });
+
     } catch (error) {
       console.error(error);
       setStatus(`エラー: ${error instanceof Error ? error.message : String(error)}`);
@@ -311,7 +344,7 @@ function MainScreen() {
           </div>
 
           {/* GeoJSONファイル表示エリア（2列） */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+          {/* <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
             <div>
               <label style={{ display: 'block', fontWeight: 'bold', marginBottom: '6px' }}>
                 読み込んだGeoJSONファイル
@@ -337,6 +370,28 @@ function MainScreen() {
                 placeholder="「変換を実行する」を押すと変換結果が表示されます"
               />
             </div>
+          </div> */}
+          <div style={{ fontSize: '12px', marginLeft: '10px' }}>
+            <p>データ件数： <strong>{Array.isArray(convertedData?.features) ? convertedData.features.length : 0}</strong> 件</p>
+          </div>
+
+          <div>
+            <button onClick={handleSplit} disabled={isProcessing}>
+              {isProcessing ? '処理中...' : 'GeoJSONファイルを選択して分割'}
+            </button>
+
+            {status && <p>{status}</p>}
+
+            {counts && (
+              <ul>
+                <li>普通建物: {counts.futsuCount.toLocaleString()} 件</li>
+                <li>堅ろう建物: {counts.kenrouCount.toLocaleString()} 件</li>
+                <li>無壁舎建物: {counts.muhekishaCount.toLocaleString()} 件</li>
+                {counts.skippedCount > 0 && (
+                  <li>対象外（スキップ）: {counts.skippedCount.toLocaleString()} 件</li>
+                )}
+              </ul>
+            )}
           </div>
 
           <div style={{ marginBottom: '1rem' }}>
@@ -369,14 +424,26 @@ function MainScreen() {
 
 // 2. 別画面（地図表示）コンポーネント
 function MapScreen() {
+  // 建築物標高（m）に応じた連続色分け
+  const ELEVATION_COLOR_EXPRESSION: any = [
+    "interpolate",
+    ["linear"],
+    ["coalesce", ["to-number", ["get", "標高"]], 0.4],
+    0.4, "#2c7bb6",
+    2.5, "#abd9e9",
+    5.0, "#ffffbf",
+    7.5, "#fdae61",
+    10.54, "#d7191c",
+  ]
+
   // ポリゴン塗りつぶしのスタイル定義
   const fillLayerStyle: FillLayerSpecification = {
     id: 'geojson-fill',
     type: 'fill',
     source: 'my-geojson',
     paint: {
-      'fill-color': '#0080ff',
-      'fill-opacity': 0.4,
+      'fill-color': ELEVATION_COLOR_EXPRESSION,
+      'fill-opacity': 0.75,
     },
   };
 
@@ -386,8 +453,8 @@ function MapScreen() {
     type: 'line',
     source: 'my-geojson',
     paint: {
-      'line-color': '#0050aa',
-      'line-width': 2,
+      'line-color': '#333333',
+      'line-width': 1,
     },
   };
 
@@ -400,6 +467,7 @@ function MapScreen() {
   const [convertedData, setConvertedData] = useState<FeatureCollection | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<import("maplibre-gl").Map | null>(null);
+  const popupRef = useRef<import("maplibre-gl").Popup | null>(null);
 
   // GeoJSONの座標を再帰的に取り出し、表示範囲（bounds）を計算する
   const getGeoJsonBounds = (
@@ -470,6 +538,48 @@ function MapScreen() {
       map.addControl(new maplibre.NavigationControl(), "top-right");
       mapInstanceRef.current = map;
 
+      // クリック時のポップアップ表示イベント
+      map.on("click", "geojson-fill", (e) => {
+        if (!e.features || e.features.length === 0) return;
+
+        const props = e.features[0].properties || {};
+        // 属性情報をHTMLテーブルに整形
+        const rows = Object.entries(props)
+          .map(
+            ([key, val]) =>
+              `<tr>
+                <th style="text-align:left; padding:2px 8px 2px 0; border-bottom:1px solid #eee; color:#555;">${key}</th>
+                <td style="padding:2px 2; border-bottom:1px solid #eee;">${val ?? "-"}</td>
+              </tr>`
+          )
+          .join("");
+
+        const html= `
+          <div style="max-height:240px; overflow-y:auto; font-size:12px; font-family:sans-serif;">
+            <div style="font-weight:bold; margin-bottom:6px; border-bottom:2px solid #007acc; padding-bottom:2px;">
+              建築物属性情報
+            </div>
+            <table style="border-collapse:collapse; eidth:100%;">
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        `;
+
+        popupRef.current?.remove();
+        popupRef.current = new maplibre.Popup({ maxWidth: "320px" })
+          .setLngLat(e.lngLat)
+          .setHTML(html)
+          .addTo(map);
+      });
+
+      // 建物ポリゴン上でマウスカーソルをポインターに変更
+      map.on("mouseenter", "geojson-fill", () => {
+        map.getCanvas().style.cursor = "pointer";
+      });
+      map.on("mouseleave", "geojson-fill", () => {
+        map.getCanvas().style.cursor = "";
+      });
+
       unlisten = await listen<FeatureCollection>("load-map-data", (event) => {
         setConvertedData(event.payload);
       });
@@ -480,6 +590,7 @@ function MapScreen() {
     return () => {
       cancelled = true;
       unlisten?.();
+      popupRef.current?.remove();
       mapInstanceRef.current?.remove();
       mapInstanceRef.current = null;
     };
@@ -513,13 +624,50 @@ function MapScreen() {
     } else {
       map.once("load", updateData);
     }
-  }, [convertedData, fillLayerStyle, lineLayerStyle]);
+  }, [convertedData]);
 
   return (
-    <div
-      ref={mapContainerRef}
-      style={{ width: "100vw", height: "100vh", margin: 0, padding: 0 }}
-    />
+    <div style={{ position: "relative", width: "100vw", height: "100vh", margin: 0, padding: 0 }}>
+      <div ref={mapContainerRef} style={{ width: "100vw", height: "100vh", margin: 0, padding: 0 }} />
+      {/* 標高の凡例（レジェンド）表示 */}
+      <div
+        style={{
+          position: "absolute",
+          bottom: "24px",
+          left: "12px",
+          background: "rgba(255, 255, 255, 0.9)",
+          padding: "10px 14px",
+          borderRadius: "6px",
+          boxShadow: "0 2px 6px rgba(0,0,0,0.2)",
+          fontSize: "12px",
+          fontFamily: "sans-serif",
+          zIndex: 1,
+        }}
+      >
+        <div style={{ fontWeight: "bold", marginBottom: "6px" }}>標高（m）</div>
+        {[
+          { color: "#d7191c", label: "10.5m以上" },
+          { color: "#fdae61", label: "7.5m" },
+          { color: "#ffffbf", label: "5.0m" },
+          { color: "#abd9e9", label: "2.5m" },
+          { color: "#2c7bb6", label: "0.4m以下" },
+        ].map((item) => (
+          <div key={item.label} style={{ display: "flex", alignItems: "center", marginBottom: "#3px" }}>
+            <span
+              style={{
+                display: "inline-block",
+                width: "14px",
+                height: "14px",
+                backgroundColor: item.color,
+                border: "1px solid #999",
+                marginRight: "6px",
+              }}
+            />
+            <span>{item.label}</span>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 
