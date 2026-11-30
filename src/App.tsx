@@ -12,6 +12,7 @@ import proj4 from "proj4";
 import type { FeatureCollection, Geometry, Position } from "geojson";
 import { logger } from "./utils/logger";
 import { invoke } from "@tauri-apps/api/core"; 
+import { mkdir, BaseDirectory } from "@tauri-apps/plugin-fs";
 
 // タブの種類を型定義
 type TabId = "building" | "rooftype" | "landuse" | "terrain";
@@ -119,6 +120,19 @@ function MainScreen() {
     };
   };
 
+  const handleCreateDataFolder = async () => {
+    try {
+      // アプリ専用のデータフォルダ内に「data」フォルダを作成
+      await mkdir('data', {
+        baseDir: BaseDirectory.AppData,
+        recursive: true,
+      });
+      console.log("dataフォルダを作成しました");
+    } catch (error) {
+      console.error("フォルダ作成エラー:", error)
+    }
+  };
+  
   const handleSplit = async () => {
     try {
       if (!selectedFileName || typeof selectedFileName !== 'string') return;
