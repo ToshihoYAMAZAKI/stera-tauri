@@ -13,21 +13,9 @@ import type { FeatureCollection, Geometry, Position } from "geojson";
 import { logger } from "./utils/logger";
 import { invoke } from "@tauri-apps/api/core"; 
 import { mkdir, BaseDirectory } from "@tauri-apps/plugin-fs";
+import "./App.css";
 
-// タブの種類を型定義
-type TabId = "building" | "rooftype" | "landuse" | "terrain";
-
-interface Tab {
-  id: TabId;
-  label: string;
-}
-
-const TABS: Tab[] = [
-  { id: "building", label: "建物モデル" },
-  { id: "rooftype", label: "屋根モデル" },
-  { id: "landuse", label: "用途地域" },
-  { id: "terrain", label: "地形モデル" },
-];
+// type / interface や proj4.defs：他のファイルでも使うようになったり、行数が長くなったりした場合は、src/types/geo.ts や src/utils/proj4Config.ts のように別ファイルへ切り出して import すると App.tsx がさらにスッキリします。
 
 // 変換元（平面直角座標系）の定義をproj4に登録
 // 例: JGD2011 / 平面直角座標第9系 (EPSG:6677)
@@ -38,18 +26,49 @@ proj4.defs([
   '+proj=tmerc +lat_0=36 +lon_0=139.8333333333333 +k=0.9999 +x_0=0 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs']
 ]);
 
+// タブの種類を型定義
+type TabId = "building" | "rooftype" | "landuse" | "terrain";
+
+type StepStatus = 'idle' | 'processing' | 'step1_done' | 'step2_done';
+
+
+interface Tab {
+  id: TabId;
+  label: string;
+}
+
 // Rust側の SplitResult と対応する型定義
 interface SplitResult {
   futsuCount: number;
   kenrouCount: number;
   muhekishaCount: number;
   skippedCount: number;
+  futsuPath: string;
+  kenrouPath: string;
+  muhekishaPath: string;
 }
+
+// Rust側の構造体と一致させる型定義
+interface Point {
+  x: number;
+  y: number;
+}
+interface Quad {
+  vertices: [Point, Point, Point, Point];
+}
+
+const TABS: Tab[] = [
+  { id: "building", label: "建物モデル" },
+  { id: "rooftype", label: "屋根モデル" },
+  { id: "landuse", label: "用途地域" },
+  { id: "terrain", label: "地形モデル" },
+];
 
 const handleInit = async () => {
   // ファイルを新規作成（既存リセット）して出力
   await logger.createNew('[React] ログを初期化しました');
 };
+
 const handleAction = async () => {
   // 追記出力（Go の log.Println と同じ感覚）
   await logger.println('[React] ボタンクリック:', { user: 'taro', coount: 1 });
@@ -64,17 +83,30 @@ function extractFileName(filePath: string): string {
 function MainScreen() {
   const [sourceText, setSourceText] = useState<string>('');
   const [resultText, setResultText] = useState<string>('');
-  const [statusMessage, setStatusMessage] = useState<string>('');
+  // const [statusMessage, setStatusMessage] = useState<string>('');
   const [fileName, setFileName] = useState<string | null>(null); 
   const [activeTab, setActiveTab] = useState<TabId>("building");
   const [convertedData, setConvertedData] = useState<FeatureCollection | null>(null);
   const [status, setStatus] = useState("待機中");
+  const [stepStatus, setStepStatus] = useState<StepStatus>("idle");
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
   const [selectedEpsg, setSelectedEpsg] = useState<string>('EPSG:6675');
   const [convertedGeoJson, setConvertedGeoJson] = useState<FeatureCollection | null>(null);
   const [searchWord, setSearchWord] = useState<string>('');
   const [counts, setCounts] = useState<SplitResult | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  // const [message, setMessage] = useState<string>("待機中...");
+  const [quads, setQuads] = useState<Quad[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  // const handleStart = async () => {
+  //   setMessage("処理を開始します...");
+  //   await invoke("start_process");
+  // };
+  // 初期メッセージを設定
+  const [statusMessage, setStatusMessage] = useState<string>(
+    "GeoJSONファイルを読み込んでください。"
+  );
 
   // 座標配列を再帰的に変換するヘルパー関数
   const transformCoordinates = (coords: any, sourceProj: string, targetProj: string): any => {
@@ -137,6 +169,7 @@ function MainScreen() {
     try {
       if (!selectedFileName || typeof selectedFileName !== 'string') return;
 
+      // handleCreateDataFolder();
       setIsProcessing(true);
       setStatus('Rustで処理中...');
       setCounts(null);
@@ -232,31 +265,27 @@ function MainScreen() {
     }
   };
 
-  // function handleSelectAndConvert(event: MouseEvent<HTMLButtonElement, MouseEvent>): void {
-  //   event.preventDefault();
+  const handleLoadAndSplit = async () => {
+    try {
+      setError(null);
+      const result = await invoke<Quad[]>("process_futsu_geojson");
+      setQuads(result);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
 
-  //   if (!sourceText.trim()) {
-  //     setStatus("先にGeoJSONファイルを開いてください");
-  //     return;
-  //   }
 
-  //   try {
-  //     setStatus("座標を変換中...");
-  //     const geoJsonData = JSON.parse(sourceText) as FeatureCollection;
-  //     if (geoJsonData.type !== "FeatureCollection" || !Array.isArray(geoJsonData.features)) {
-  //       throw new Error("有効なGeoJSON FeatureCollectionではありません。");
-  //     }
-
-  //     const result = convertGeoJsonToLatLon(geoJsonData, selectedEpsg);
-  //     setConvertedData(result);
-  //     setResultText(JSON.stringify(result, null, 2));
-  //     setStatus("座標変換が完了しました");
-  //   } catch (error) {
-  //     console.error(error);
-  //     setStatus(`変換エラー: ${error instanceof Error ? error.message : String(error)}`);
-  //   }
-  // }
-
+  // 次のRustコマンドを呼び出す例
+  const handleNextStep = async () => {
+    if (!counts) return;
+    await invoke('next_rust_command', {
+      futsuPath: counts.futsuPath,
+      kenrouPath: counts.kenrouPath,
+      muhekishaPath: counts.muhekishaPath,
+    });
+  };
+  
   // 3. 変換後のファイルを保存する
   // const handleSaveDxf = async () => {
   //   if (!resultText) {
@@ -305,9 +334,55 @@ function MainScreen() {
   //   marginRight: '12px',
   // };
 
+   // 処理1の実行
+  const handleStep1 = async () => {
+    setStepStatus('processing');
+    try {
+      // ここにAPI通信や重い処理を書く
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      
+      // 処理1が終わったら状態を更新
+      setStepStatus('step1_done');
+    } catch (error) {
+      // エラー時の処理
+    }
+  };
+
+  // 処理2の実行
+  const handleStep2 = async () => {
+    setStepStatus('processing');
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      setStepStatus('step2_done');
+    } catch (error) {
+      // エラー時の処理
+    }
+  };
+
+  // 状態に応じたメッセージの定義
+  const messages: Record<StepStatus, { done: string; next: string }> = {
+    idle: {
+      done: '',
+      next: 'まずは「処理1」を実行してください。',
+    },
+    processing: {
+      done: '処理を実行中です...',
+      next: '完了するまでお待ちください。',
+    },
+    step1_done: {
+      done: '✅ 処理1が完了しました！',
+      next: '👉 次に「処理2」のボタンを押してデータを確定させてください。',
+    },
+    step2_done: {
+      done: '✅ 処理2が完了しました！',
+      next: '🎉 すべての工程が終了しました。画面を閉じて問題ありません。',
+    },
+  }; 
+
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
       <h2>3次元都市モデル制作ツール</h2>
+
       {/* タブバー上部エリア */}
       <div style={{ display: "flex", borderBottom: "1px solid #ccc", background: "#f5f5f5" }}>
         {TABS.map((tab) => (
@@ -342,70 +417,18 @@ function MainScreen() {
               変換を実行する
             </button>
             <button onClick={handleSelectMap} style={{ padding: '8px 16px', cursor: 'pointer' }}>
-              変換後のファイルを保存する
+              変換後のファイルを保存
             </button>
           </div>
 
-          {/* ステータスメッセージ */}
-          {statusMessage && (
-            <div style={{ marginBottom: '16px', padding: '8px', backgroundColor: '#f0f4f8', borderRadius: '4px' }}>
-              {statusMessage}
-            </div>
-          )}
-
-          <div style={{ fontSize: '14px' }}>
-            <p> 開いているファイル： {fileName ?? "未選択"}</p>
-          </div>
-
-          {/* GeoJSONファイル表示エリア（2列） */}
-          {/* <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
-            <div>
-              <label style={{ display: 'block', fontWeight: 'bold', marginBottom: '6px' }}>
-                読み込んだGeoJSONファイル
-              </label>
-              <textarea
-                value={sourceText}
-                onChange={(e) => setSourceText(e.target.value)}
-                rows={20}
-                style={{ width: '100%', fontFamily: 'monospace', fontSize: '12px' }}
-                placeholder="「GeoJSONファイルを開く」を押すと内容が表示されます"
-              />
-            </div>
-
-            <div>
-              <label style={{ display: 'block', fontWeight: 'bold', marginBottom: '6px' }}>
-                変換後のファイル
-              </label>
-              <textarea
-                value={resultText}
-                onChange={(e) => setResultText(e.target.value)}
-                rows={20}
-                style={{ width: '100%', fontFamily: 'monospace', fontSize: '12px' }}
-                placeholder="「変換を実行する」を押すと変換結果が表示されます"
-              />
-            </div>
-          </div> */}
-          <div style={{ fontSize: '12px', marginLeft: '10px' }}>
-            <p>データ件数： <strong>{Array.isArray(convertedData?.features) ? convertedData.features.length : 0}</strong> 件</p>
-          </div>
-
-          <div>
-            <button onClick={handleSplit} disabled={isProcessing}>
-              {isProcessing ? '処理中...' : 'GeoJSONファイルを選択して分割'}
+          <div style={{ padding: '20px' }}>
+            {/* 操作ボタン */}
+            <button onClick={handleStep1} disabled={stepStatus !== 'idle'}>
+              処理1を実行
             </button>
-
-            {status && <p>{status}</p>}
-
-            {counts && (
-              <ul>
-                <li>普通建物: {counts.futsuCount.toLocaleString()} 件</li>
-                <li>堅ろう建物: {counts.kenrouCount.toLocaleString()} 件</li>
-                <li>無壁舎建物: {counts.muhekishaCount.toLocaleString()} 件</li>
-                {counts.skippedCount > 0 && (
-                  <li>対象外（スキップ）: {counts.skippedCount.toLocaleString()} 件</li>
-                )}
-              </ul>
-            )}
+            <button onClick={handleStep2} disabled={stepStatus !== 'step1_done'} style={{ marginLeft: '8px' }}>
+              処理2を実行
+            </button>
           </div>
 
           <div style={{ marginBottom: '1rem' }}>
@@ -416,21 +439,62 @@ function MainScreen() {
             </select>
           </div>
 
-          {/* <button onClick={handleConvert} style={{ padding: '0.5rem 1rem', cursor: 'pointer' }}>
-            GeoJSONファイルを地図に表示
-          </button> */}
+          <div style={{ fontSize: '14px' }}>
+            <p> 開いているファイル： {fileName ?? "未選択"}</p>
+          </div>
+          <div style={{ fontSize: '12px', marginLeft: '10px' }}>
+            <p>データ件数： <strong>{Array.isArray(convertedData?.features) ? convertedData.features.length : 0}</strong> 件</p>
+          </div>
+          {/* <div className="container">
+            <button onClick={handleStart}>処理開始</button>
+          </div> */}
 
+          {/* 中段操作ボタン */}
+          <div style={{ marginBottom: '16px', display: 'flex', gap: '12px', alignItems: 'center' }}>
+            <button onClick={handleSplit} disabled={isProcessing} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+              {isProcessing ? '処理中...' : 'GeoJSONファイルを分割'}
+            </button>
+            {counts && (
+              <ul style={{ fontSize: '14px' }}>
+                <li>普通建物: {counts.futsuCount.toLocaleString()} 件</li>
+                <li>堅ろう建物: {counts.kenrouCount.toLocaleString()} 件</li>
+                <li>無壁舎建物: {counts.muhekishaCount.toLocaleString()} 件</li>
+                {counts.skippedCount > 0 && (
+                  <li>対象外（スキップ）: {counts.skippedCount.toLocaleString()} 件</li>
+                )}
+              </ul>
+            )}
+          </div>
+
+          <div style={{ marginBottom: '16px', display: 'flex', gap: '12px', alignItems: 'center' }}>
+            <button onClick={handleLoadAndSplit} disabled={isProcessing} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+              {isProcessing ? '処理中...' : '普通建物を四角形に分割'}
+            </button>
+            {error && <p style={{ color: "red" }}>{error}</p>}
+              <p style={{ fontSize: '14px' }}>分割された四角形の数: {quads.length}</p>
+          </div>
+          <div style={{ paddingLeft: '16px', fontFamily: 'monospace', fontSize: '14px' }}>
+              <p>進行状況：("setStatus"){status}</p>
+          </div>
         </div>}
+
         {activeTab === "rooftype" && <div>ここに屋根タイプを設定する画面を表示</div>}
         {activeTab === "landuse" && <div>ここに用途地域の着色を設定する画面を表示</div>}
         {activeTab === "terrain" && <div>ここに地形モデルを作成する画面を表示</div>}
       </div>
-      <div style={{ paddingLeft: '16px', fontFamily: 'monospace', fontSize: '12px' }}>
-        <p>進行状況：{status}</p>
-      </div>
-      <div>
-        <button onClick={handleInit}>ログ新規作成</button>
-        <button onClick={handleAction}>ログ追記</button>
+      
+      <div className="progress-box">
+        {/* {statusMessage && (
+          <div style={{ marginBottom: '16px', padding: '8px', backgroundColor: '#f0f4f8', borderRadius: '4px', fontSize: '14px', }}>
+            {statusMessage}
+          </div>
+        )} */}
+        {messages[stepStatus].done && <p><strong>{messages[stepStatus].done}</strong></p>}
+        <p>{messages[stepStatus].next}</p>
+        <div>
+          <button onClick={handleInit} style={{ padding: '8px 16px', width: '120px', marginLeft: 'auto', cursor: 'pointer' }}>ログ新規作成</button>
+          <button onClick={handleAction} style={{ padding: '8px 16px', width: '120px', marginLeft: 'auto', cursor: 'pointer' }}>ログ追記</button>
+        </div>
       </div>
     </div>
   );
@@ -438,6 +502,17 @@ function MainScreen() {
 
 // 2. 別画面（地図表示）コンポーネント
 function MapScreen() {
+  const [convertedData, setConvertedData] = useState<FeatureCollection | null>(null);
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapInstanceRef = useRef<import("maplibre-gl").Map | null>(null);
+  const popupRef = useRef<import("maplibre-gl").Popup | null>(null);
+  // 初期表示位置（名古屋周辺）
+  const [viewState] = useState({
+    longitude: 136.900,
+    latitude: 35.185,
+    zoom: 14,
+  });
+
   // 建築物標高（m）に応じた連続色分け
   const ELEVATION_COLOR_EXPRESSION: any = [
     "interpolate",
@@ -471,17 +546,6 @@ function MapScreen() {
       'line-width': 1,
     },
   };
-
-  // 初期表示位置（名古屋周辺）
-  const [viewState] = useState({
-    longitude: 136.900,
-    latitude: 35.185,
-    zoom: 14,
-  });
-  const [convertedData, setConvertedData] = useState<FeatureCollection | null>(null);
-  const mapContainerRef = useRef<HTMLDivElement | null>(null);
-  const mapInstanceRef = useRef<import("maplibre-gl").Map | null>(null);
-  const popupRef = useRef<import("maplibre-gl").Popup | null>(null);
 
   // GeoJSONの座標を再帰的に取り出し、表示範囲（bounds）を計算する
   const getGeoJsonBounds = (
