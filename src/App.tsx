@@ -29,7 +29,7 @@ proj4.defs([
 // タブの種類を型定義
 type TabId = "building" | "rooftype" | "landuse" | "terrain";
 
-type StepStatus = 'idle' | 'processing' | 'step1_done' | 'step2_done';
+type StepStatus = 'idle' | 'processing' | 'step1_done' | 'step2_done' | 'step3_done' | 'step4_done';
 
 
 interface Tab {
@@ -152,43 +152,24 @@ function MainScreen() {
     };
   };
 
-  const handleCreateDataFolder = async () => {
-    try {
-      // アプリ専用のデータフォルダ内に「data」フォルダを作成
-      await mkdir('data', {
-        baseDir: BaseDirectory.AppData,
-        recursive: true,
-      });
-      console.log("dataフォルダを作成しました");
-    } catch (error) {
-      console.error("フォルダ作成エラー:", error)
-    }
-  };
+  // アプリ専用のデータフォルダ内に「data」フォルダを作成
+  // const handleCreateDataFolder = async () => {
+  //   try {
+  //     await mkdir('data', {
+  //       baseDir: BaseDirectory.AppData,
+  //       recursive: true,
+  //     });
+  //     console.log("dataフォルダを作成しました");
+  //   } catch (error) {
+  //     console.error("フォルダ作成エラー:", error)
+  //   }
+  // };
   
-  const handleSplit = async () => {
-    try {
-      if (!selectedFileName || typeof selectedFileName !== 'string') return;
-
-      // handleCreateDataFolder();
-      setIsProcessing(true);
-      setStatus('Rustで処理中...');
-      setCounts(null);
-
-      const result = await invoke<SplitResult>('split_geojson', {
-        filePath: selectedFileName,
-      });
-
-      setCounts(result);
-      setStatus('分割が完了しました！');
-    } catch (error) {
-      setStatus(`エラー: ${String(error)}`);
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
+  // GeoJSONファイルを選択して座標変換し、別画面で地図表示する
   const handleSelectMap = async () => {
     try {
+      await logger.println('[React]「ファイルを開く」 ボタンクリック:');
+
       // 1. ファイル選択ダイアログを開く
       const selectedPath = await open({
         multiple: false,
@@ -265,13 +246,47 @@ function MainScreen() {
     }
   };
 
+  // 建築物標高ファイルを普通建物と堅ろう建物と無壁舎建物に分割する
+  const handleSplit = async () => {
+    try {
+      await logger.println('[React]「ファイルを分割」ボタンクリック:');
+      
+      if (!selectedFileName || typeof selectedFileName !== 'string') return;
+
+      setIsProcessing(true);
+      setStatus('Rustで処理中...');
+      setCounts(null);
+
+      const result = await invoke<SplitResult>('split_geojson', {
+        filePath: selectedFileName,
+      });
+
+      setCounts(result);
+      setStatus('分割が完了しました！');
+    } catch (error) {
+      setStatus(`エラー: ${String(error)}`);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // 普通建物に傾斜屋根を掛けるために四角形に分割する
   const handleLoadAndSplit = async () => {
     try {
+      await logger.println('[React]「四角形に分割」ボタンクリック:');
+
+      setIsProcessing(true);
+      setStatus('Rustで処理中...');
+      
       setError(null);
       const result = await invoke<Quad[]>("process_futsu_geojson");
+      
       setQuads(result);
-    } catch (err) {
-      setError(String(err));
+      setStatus('分割が完了しました！');
+    } catch (error) {
+      setStatus(`エラー: ${String(error)}`);
+    } finally {
+      setIsProcessing(false);
     }
   };
 
@@ -334,14 +349,21 @@ function MainScreen() {
   //   marginRight: '12px',
   // };
 
-   // 処理1の実行
+  // 処理1の実行
   const handleStep1 = async () => {
     setStepStatus('processing');
     try {
       // ここにAPI通信や重い処理を書く
+      await handleSelectMap();
       await new Promise((resolve) => setTimeout(resolve, 1000));
       
       // 処理1が終わったら状態を更新
+      // if (!selectedFileName || typeof selectedFileName !== 'string') {
+      //   setStepStatus('idle');
+      //   return;
+      // } else {
+      //   setStepStatus('step1_done');
+      // }
       setStepStatus('step1_done');
     } catch (error) {
       // エラー時の処理
@@ -352,8 +374,21 @@ function MainScreen() {
   const handleStep2 = async () => {
     setStepStatus('processing');
     try {
+      await handleSplit();
       await new Promise((resolve) => setTimeout(resolve, 1000));
       setStepStatus('step2_done');
+    } catch (error) {
+      // エラー時の処理
+    }
+  };
+
+  // 処理3の実行
+  const handleStep3 = async () => {
+    setStepStatus('processing');
+    try {
+      await handleLoadAndSplit();
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      setStepStatus('step3_done');
     } catch (error) {
       // エラー時の処理
     }
@@ -363,19 +398,27 @@ function MainScreen() {
   const messages: Record<StepStatus, { done: string; next: string }> = {
     idle: {
       done: '',
-      next: 'まずは「処理1」を実行してください。',
+      next: 'まずは「GeoJSONファイルを開く」ボタンを押して、基盤地図情報(国土地理院）からQGISで作成した建物標高.geojsonファイルを読み込ませて下さい。',
     },
     processing: {
       done: '処理を実行中です...',
       next: '完了するまでお待ちください。',
     },
     step1_done: {
-      done: '✅ 処理1が完了しました！',
-      next: '👉 次に「処理2」のボタンを押してデータを確定させてください。',
+      done: '✅ 建物標高.geojsonファイルが読み込まれました。',
+      next: '👉 「GeoJSONファイルを分割」ボタンを押して、建物データを普通建物・堅ろう建物・無璧舎建物に分割して下さい。',
     },
     step2_done: {
-      done: '✅ 処理2が完了しました！',
-      next: '🎉 すべての工程が終了しました。画面を閉じて問題ありません。',
+      done: '✅ 建物データが普通建物・堅ろう建物・無璧舎建物に分割されました。',
+      next: '👉 「普通建物を四角形に分割」ボタンを押して、普通建物に傾斜屋根をかける場合は四角形分割を行なって下さい。普通建物に傾斜屋根をかけない場合はファイル出力に進んでください。なお、COLLADAファイル以外で出力する場合は三角メッシュに分割して下さい。',
+    },
+    step3_done: {
+      done: '✅ 普通建物に四角形分割が行われました。',
+      next: '🎉 出力するファイル形式を選択して下さい。なお、COLLADAファイル以外で出力する場合は、先ず三角メッシュに分割して下さい。「変換を実行する」ボタンを押してファイルの変換を実行してください。',
+    },
+    step4_done: {
+      done: '✅ 三角メッシュ分割が行われました。',
+      next: '🎉 出力するファイル形式を選択して下さい。「変換を実行する」ボタンを押してファイルの変換を実行してください。',
     },
   }; 
 
@@ -410,7 +453,11 @@ function MainScreen() {
           
           {/* 上部操作ボタン */}
           <div style={{ marginBottom: '16px', display: 'flex', gap: '12px', alignItems: 'center' }}>
-            <button onClick={handleSelectMap} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+            {/* <button onClick={handleStep1} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+              GeoJSONファイルを開く
+            </button> */}
+            {/* 操作ボタン */}
+            <button onClick={handleStep1} style={{ padding: '8px 16px', cursor: 'pointer' }} disabled={stepStatus !== 'idle'}>
               GeoJSONファイルを開く
             </button>
             <button onClick={handleSelectMap} style={{ padding: '8px 16px', cursor: 'pointer', fontWeight: 'bold' }}>
@@ -418,16 +465,6 @@ function MainScreen() {
             </button>
             <button onClick={handleSelectMap} style={{ padding: '8px 16px', cursor: 'pointer' }}>
               変換後のファイルを保存
-            </button>
-          </div>
-
-          <div style={{ padding: '20px' }}>
-            {/* 操作ボタン */}
-            <button onClick={handleStep1} disabled={stepStatus !== 'idle'}>
-              処理1を実行
-            </button>
-            <button onClick={handleStep2} disabled={stepStatus !== 'step1_done'} style={{ marginLeft: '8px' }}>
-              処理2を実行
             </button>
           </div>
 
@@ -451,7 +488,7 @@ function MainScreen() {
 
           {/* 中段操作ボタン */}
           <div style={{ marginBottom: '16px', display: 'flex', gap: '12px', alignItems: 'center' }}>
-            <button onClick={handleSplit} disabled={isProcessing} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+            <button onClick={handleStep2} disabled={stepStatus !== 'step1_done'} style={{ padding: '8px 16px', cursor: 'pointer' }}>
               {isProcessing ? '処理中...' : 'GeoJSONファイルを分割'}
             </button>
             {counts && (
@@ -467,14 +504,14 @@ function MainScreen() {
           </div>
 
           <div style={{ marginBottom: '16px', display: 'flex', gap: '12px', alignItems: 'center' }}>
-            <button onClick={handleLoadAndSplit} disabled={isProcessing} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+            <button onClick={handleStep3} disabled={isProcessing} style={{ padding: '8px 16px', cursor: 'pointer' }}>
               {isProcessing ? '処理中...' : '普通建物を四角形に分割'}
             </button>
             {error && <p style={{ color: "red" }}>{error}</p>}
               <p style={{ fontSize: '14px' }}>分割された四角形の数: {quads.length}</p>
           </div>
           <div style={{ paddingLeft: '16px', fontFamily: 'monospace', fontSize: '14px' }}>
-              <p>進行状況：("setStatus"){status}</p>
+              <p>進行状況：{status}</p>
           </div>
         </div>}
 
