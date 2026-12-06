@@ -1,18 +1,18 @@
-import { useEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useRef, useState } from "react";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { readTextFile } from "@tauri-apps/plugin-fs";
 import { setWorkerUrl } from "maplibre-gl";
 import workerUrl from  "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import type { FillLayerSpecification, LineLayerSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 setWorkerUrl(workerUrl);
 import proj4 from "proj4";
-import type { FeatureCollection, Geometry, Position } from "geojson";
+import type { FeatureCollection, Geometry } from "geojson";
 import { logger } from "./utils/logger";
 import { invoke } from "@tauri-apps/api/core"; 
-import { mkdir, BaseDirectory } from "@tauri-apps/plugin-fs";
+// import { mkdir, BaseDirectory } from "@tauri-apps/plugin-fs";
 import "./App.css";
 
 // type / interface や proj4.defs：他のファイルでも使うようになったり、行数が長くなったりした場合は、src/types/geo.ts や src/utils/proj4Config.ts のように別ファイルへ切り出して import すると App.tsx がさらにスッキリします。
@@ -29,8 +29,9 @@ proj4.defs([
 // タブの種類を型定義
 type TabId = "building" | "rooftype" | "landuse" | "terrain";
 
-type StepStatus = 'idle' | 'processing' | 'step1_done' | 'step2_done' | 'step3_done' | 'step4_done';
+type StepStatus = 'idle' | 'processing' | 'step1_done' | 'step2_done' | 'step3_done' | 'step4_done' | 'step5_done';
 
+type ExportFormat = 'dae' | 'obj' | 'stl';
 
 interface Tab {
   id: TabId;
@@ -56,6 +57,9 @@ interface Point {
 interface Quad {
   vertices: [Point, Point, Point, Point];
 }
+interface Triangle {
+  vertices: [[number, number], [number, number], [number, number]];
+}
 
 const TABS: Tab[] = [
   { id: "building", label: "建物モデル" },
@@ -64,14 +68,21 @@ const TABS: Tab[] = [
   { id: "terrain", label: "地形モデル" },
 ];
 
+const FORMAT_OPTIONS: { value: ExportFormat; label: string; ext: string }[] = [
+  { value: "dae", label: "COLLADA (.dae)", ext: "dae" },
+  { value: "obj", label: "Wavefront OBJ (.obj)", ext: "obj" },
+  { value: "stl", label: "STL (.stl)", ext: "stl" },
+];
+
+// ログファイルの新規作成
 const handleInit = async () => {
   // ファイルを新規作成（既存リセット）して出力
   await logger.createNew('[React] ログを初期化しました');
 };
-
+// ログファイルの追記
 const handleAction = async () => {
   // 追記出力（Go の log.Println と同じ感覚）
-  await logger.println('[React] ボタンクリック:', { user: 'taro', coount: 1 });
+  await logger.println('[React] ボタンクリック:', { user: 'taro', count: 1 });
 };
 
 // extractFileNameでファイル名を取得する
@@ -91,13 +102,15 @@ function MainScreen() {
   const [stepStatus, setStepStatus] = useState<StepStatus>("idle");
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
   const [selectedEpsg, setSelectedEpsg] = useState<string>('EPSG:6675');
-  const [convertedGeoJson, setConvertedGeoJson] = useState<FeatureCollection | null>(null);
-  const [searchWord, setSearchWord] = useState<string>('');
+  // const [convertedGeoJson, setConvertedGeoJson] = useState<FeatureCollection | null>(null);
+  // const [searchWord, setSearchWord] = useState<string>('');
   const [counts, setCounts] = useState<SplitResult | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   // const [message, setMessage] = useState<string>("待機中...");
   const [quads, setQuads] = useState<Quad[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [triangles, setTriangles] = useState<Triangle[]>([]);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('dae');
 
   // const handleStart = async () => {
   //   setMessage("処理を開始します...");
@@ -152,21 +165,8 @@ function MainScreen() {
     };
   };
 
-  // アプリ専用のデータフォルダ内に「data」フォルダを作成
-  // const handleCreateDataFolder = async () => {
-  //   try {
-  //     await mkdir('data', {
-  //       baseDir: BaseDirectory.AppData,
-  //       recursive: true,
-  //     });
-  //     console.log("dataフォルダを作成しました");
-  //   } catch (error) {
-  //     console.error("フォルダ作成エラー:", error)
-  //   }
-  // };
-  
   // GeoJSONファイルを選択して座標変換し、別画面で地図表示する
-  const handleSelectMap = async () => {
+  const handleSelectMap = async (): Promise<boolean> => {
     try {
       await logger.println('[React]「ファイルを開く」 ボタンクリック:');
 
@@ -182,10 +182,10 @@ function MainScreen() {
         ],
       });
 
-      // キャンセルされた場合は何もしない
+      // ★ キャンセルされた場合はメッセージ（status）を更新せず、false を返して終了
       if (!selectedPath) {
-        setStatus("ファイル選択がキャンセルされました");
-        return;
+        // setStatus("ファイル選択がキャンセルされました");
+        return false;
       }
 
       if (typeof selectedPath === "string") {
@@ -240,18 +240,21 @@ function MainScreen() {
         setStatus("別画面の作成に失敗しました");
       });
 
+      return true; // ★ 正常完了
+
     } catch (error) {
       console.error(error);
       setStatus(`エラー: ${error instanceof Error ? error.message : String(error)}`);
+      return false; // ★ エラー発生
     }
   };
 
   // 建築物標高ファイルを普通建物と堅ろう建物と無壁舎建物に分割する
-  const handleSplit = async () => {
+  const handleSplit = async (): Promise<boolean> => {
     try {
       await logger.println('[React]「ファイルを分割」ボタンクリック:');
       
-      if (!selectedFileName || typeof selectedFileName !== 'string') return;
+      if (!selectedFileName || typeof selectedFileName !== 'string') return false;
 
       setIsProcessing(true);
       setStatus('Rustで処理中...');
@@ -263,15 +266,17 @@ function MainScreen() {
 
       setCounts(result);
       setStatus('分割が完了しました！');
+      return true;
     } catch (error) {
       setStatus(`エラー: ${String(error)}`);
+      return false;
     } finally {
       setIsProcessing(false);
     }
   };
 
   // 普通建物に傾斜屋根を掛けるために四角形に分割する
-  const handleLoadAndSplit = async () => {
+  const handlePolygonSplit = async (): Promise<boolean> => {
     try {
       await logger.println('[React]「四角形に分割」ボタンクリック:');
 
@@ -283,49 +288,90 @@ function MainScreen() {
       
       setQuads(result);
       setStatus('分割が完了しました！');
+      return true;
     } catch (error) {
       setStatus(`エラー: ${String(error)}`);
+      return false;
     } finally {
       setIsProcessing(false);
     }
   };
 
+  // 三角メッシュに分割する処理
+  const handleTriangleMesh = async (): Promise<boolean> => {
+    try {
+      await logger.println('[React]「三角メッシュに分割」ボタンクリック:');
+      
+      setIsProcessing(true);
+      setStatus('Rustで三角メッシュ分割を実行中...');
+      setError(null);
 
-  // 次のRustコマンドを呼び出す例
-  const handleNextStep = async () => {
-    if (!counts) return;
-    await invoke('next_rust_command', {
-      futsuPath: counts.futsuPath,
-      kenrouPath: counts.kenrouPath,
-      muhekishaPath: counts.muhekishaPath,
-    });
+      const result = await invoke<Triangle[]>("process_triangle_mesh");
+
+      setTriangles(result);
+      setStatus('三角メッシュ分割が完了しました！');
+      return true; // 正常完了
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      setError(errMsg);
+      setStatus(`エラー: ${errMsg}`);
+      return false; // エラー発生
+    } finally {
+      setIsProcessing(false);
+    }
   };
-  
-  // 3. 変換後のファイルを保存する
-  // const handleSaveDxf = async () => {
-  //   if (!resultText) {
-  //     setStatusMessage('保存する変換後データがありません。');
-  //     return;
-  //   }
 
-  //   try {
-  //     const savePath = await save({
-  //       filters: [{ name: 'DXF Files', extensions: ['dxf'] }],
-  //       defaultPath: 'transformed.dxf',
-  //     });
+  // 変換を実行してファイルを保存する
+  const handleSaveFile = async (): Promise<boolean> => {
+    try {
+      await logger.println(`[React]「変換して保存」ボタンクリック (形式: ${exportFormat}):`);
+      
+      // COLLADA以外を選んでいるのに三角メッシュ分割が未実行の場合の事前チェック
+      // ※ handleStep5 で 'processing' に変わるため、triangles.length === 0 で判定するのが確実です
+      if (exportFormat !== 'dae' && triangles.length === 0) {
+        setStatus('エラー: COLLADA以外の形式を選択する場合は、先に「三角メッシュに分割」を実行してください。');
+        return false;
+      }
+      
+      const selectedOption = FORMAT_OPTIONS.find(opt => opt.value === exportFormat)!;
+      // 元のファイル名から拡張子を除いたベース名を作成（例: building.geojson -> building.dae）
+      const baseName = fileName ? fileName.replace(/\.[^/.]+$/, "") : "output_model";
 
-  //     if (!savePath) return;
+      // 1. 保存先ダイアログを開く
+      const savePath = await save({
+        title: "3Dモデルを保存",
+        defaultPath: `${baseName}.${selectedOption.ext}`,
+        filters: [
+          {
+            name: selectedOption.label, extensions: [selectedOption.ext],
+          },
+        ],
+      });
 
-  //     const msg = await invoke<string>('save_dxf_text', {
-  //       filePath: savePath,
-  //       content: resultText,
-  //     });
-  //     setStatusMessage(`${msg}: ${savePath}`);
+      // ★ キャンセルされた場合はメッセージを更新せずそのまま終了
+      if (!savePath) {
+        return false;
+      }
 
-  //   } catch (error) {
-  //     console.error('保存エラー:', error);
-  //   }
-  // };
+      setIsProcessing(true);
+      setStatus(`${selectedOption.label} に変換してで保存中...`);
+
+      // 2. Rust側で変換とファイル書き出しを一括実行
+      const msg = await invoke<string>('export_3d_model', {
+        savePath: savePath,
+        format: exportFormat,
+      });
+
+      setStatus(`${msg} (${extractFileName(savePath)})`);
+      return true;
+    } catch (error) {
+      console.error("保存中にエラーが発生しました:", error);
+      setStatus(`エラー: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    } finally {
+      setIsProcessing(false);
+    }
+  };
 
   // 共通の読み取り専用ボックスのスタイル
   // const viewerStyle: React.CSSProperties = {
@@ -351,22 +397,22 @@ function MainScreen() {
 
   // 処理1の実行
   const handleStep1 = async () => {
+    const prevStatus = stepStatus; // 実行前の状態を保持（通常は 'idle'）
     setStepStatus('processing');
     try {
+      const isSuccess = await handleSelectMap();
+      // ★ キャンセルまたはエラー時は元の状態に戻して終了（完了メッセージを出さない）
+      if (!isSuccess) {
+        setStepStatus(prevStatus); // キャンセルされた場合は元の状態に戻す
+        return;
+      }
       // ここにAPI通信や重い処理を書く
-      await handleSelectMap();
+      // await handleSelectMap();
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      
-      // 処理1が終わったら状態を更新
-      // if (!selectedFileName || typeof selectedFileName !== 'string') {
-      //   setStepStatus('idle');
-      //   return;
-      // } else {
-      //   setStepStatus('step1_done');
-      // }
       setStepStatus('step1_done');
     } catch (error) {
       // エラー時の処理
+      setStepStatus(prevStatus);
     }
   };
 
@@ -386,11 +432,52 @@ function MainScreen() {
   const handleStep3 = async () => {
     setStepStatus('processing');
     try {
-      await handleLoadAndSplit();
+      await handlePolygonSplit();
       await new Promise((resolve) => setTimeout(resolve, 1000));
       setStepStatus('step3_done');
     } catch (error) {
       // エラー時の処理
+    }
+  };
+
+  // 処理4の実行
+  const handleStep4 = async () => {
+    const prevStatus = stepStatus; // 実行前の状態を保持（通常は 'step3_done'）
+    setStepStatus('processing');
+
+    try {
+      const isSuccess = await handleTriangleMesh();
+      // ★ キャンセルまたはエラー時は元の状態に戻して終了（完了メッセージを出さない）
+      if (!isSuccess) {
+        setStepStatus(prevStatus); // エラーが発生した場合は元の状態に戻す
+        return;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      setStepStatus('step4_done'); // ★ ここで下部メッセージが step4_done に切り替わる
+    } catch (error) {
+      // エラー時の処理
+      setStepStatus(prevStatus);
+    }
+  };
+
+  // 処理5の実行
+  const handleStep5 = async () => {
+    const prevStatus = stepStatus; // 実行前の状態を保持（通常は 'step4_done'）
+    setStepStatus('processing');
+    try {
+      const isSuccess = await handleSaveFile();
+      // ★ キャンセルまたはエラー時は元の状態に戻して終了（完了メッセージを出さない）
+      if (!isSuccess) {
+        setStepStatus(prevStatus); // エラーが発生した場合は元の状態に戻す
+        return;
+      }
+      
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      setStepStatus('step5_done'); // ★ ここで下部メッセージが step5_done に切り替わる
+    } catch (error) {
+      // エラー時の処理
+      setStepStatus(prevStatus); // エラーが発生した場合は step4_done に戻す
     }
   };
 
@@ -419,6 +506,10 @@ function MainScreen() {
     step4_done: {
       done: '✅ 三角メッシュ分割が行われました。',
       next: '🎉 出力するファイル形式を選択して下さい。「変換を実行する」ボタンを押してファイルの変換を実行してください。',
+    },
+    step5_done: {
+      done: '✅ 指定されたファイル形式でファイル出力が行われました。',
+      next: '🎉 処理が完了しました。必要に応じて、別画面で地図表示を確認してください。',
     },
   }; 
 
@@ -460,12 +551,12 @@ function MainScreen() {
             <button onClick={handleStep1} style={{ padding: '8px 16px', cursor: 'pointer' }} disabled={stepStatus !== 'idle'}>
               GeoJSONファイルを開く
             </button>
-            <button onClick={handleSelectMap} style={{ padding: '8px 16px', cursor: 'pointer', fontWeight: 'bold' }}>
+            {/* <button onClick={handleSelectMap} style={{ padding: '8px 16px', cursor: 'pointer', fontWeight: 'bold' }}>
               変換を実行する
             </button>
-            <button onClick={handleSelectMap} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+            <button onClick={handleSaveFile} style={{ padding: '8px 16px', cursor: 'pointer' }}>
               変換後のファイルを保存
-            </button>
+            </button> */}
           </div>
 
           <div style={{ marginBottom: '1rem' }}>
@@ -503,15 +594,41 @@ function MainScreen() {
             )}
           </div>
 
+          {/* ステップ3: 四角形分割 */}
           <div style={{ marginBottom: '16px', display: 'flex', gap: '12px', alignItems: 'center' }}>
-            <button onClick={handleStep3} disabled={isProcessing} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+            <button onClick={handleStep3} disabled={isProcessing || stepStatus !== 'step2_done'} style={{ padding: '8px 16px', cursor: 'pointer' }}>
               {isProcessing ? '処理中...' : '普通建物を四角形に分割'}
             </button>
             {error && <p style={{ color: "red" }}>{error}</p>}
               <p style={{ fontSize: '14px' }}>分割された四角形の数: {quads.length}</p>
           </div>
+
+          {/* ステップ4: 三角メッシュ分割 */}
+          <div style={{ marginBottom: '16px', display: 'flex', gap: '12px', alignItems: 'center' }}>
+            <button onClick={handleStep4} disabled={isProcessing || (stepStatus !== 'step2_done' && stepStatus !== 'step3_done')} style={{ padding: '8px 16px', cursor: 'pointer' }}>
+              {isProcessing ? '処理中...' : '三角メッシュに分割'}
+            </button>
+            {error && <p style={{ color: "red" }}>{error}</p>}
+              <p style={{ fontSize: '14px' }}>分割された三角形の数: {triangles.length}</p>
+          </div>
+
           <div style={{ paddingLeft: '16px', fontFamily: 'monospace', fontSize: '14px' }}>
               <p>進行状況：{status}</p>
+          </div>
+
+          {/* ステップ5（最終出力）: 出力形式の選択と変換・保存 */}
+          <div style={{
+            marginBottom: '20px', padding: "12px", backgroundColor: "#f8f9fa", border: "1px solid #ddd", borderRadius: "6px", display: 'flex', gap: '12px', alignItems: 'center' }}>
+            <label style={{ fontWeight: "bold", fontSize: "14px" }}>出力ファイル形式:</label>
+            <select value={exportFormat} onChange={(e) => setExportFormat(e.target.value as ExportFormat)} disabled={isProcessing} style={{ padding: '6px 10px', fontSize: '14px' }}>
+              {FORMAT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+            <button onClick={handleStep5} disabled={isProcessing || (stepStatus !== 'step2_done' && stepStatus !== 'step3_done' && stepStatus !== 'step4_done' && stepStatus !== 'step5_done')}
+            style={{ padding: '8px 18px', cursor: 'pointer', fontWeight: 'bold', backgroundColor: '#007acc', color: '#fff', border: 'none', borderRadius: '4px' }}>
+              {isProcessing ? "変換・保存中..." : "変換を実行して保存"}
+            </button>
           </div>
         </div>}
 
