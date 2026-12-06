@@ -12,9 +12,16 @@ pub struct Point {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Quad {
     pub vertices: [Point; 4],
+    pub properties: Option<JsonObject>, // Optional properties for each quad
 }
 
-pub fn split_polygon_from_file(file_path: &Path) -> Result<Vec<Quad>, String> {
+// 元のポリゴン座標と属性情報のペアを保持する内部用構造体
+struct PolygonWithProps {
+    ring: Vec<Point>,
+    properties: Option<JsonObject>,
+}
+
+pub fn split_polygon_from_file(file_path: &Path) -> Result<(Vec<Quad>, Option<JsonObject>), String> {
     let content = fs::read_to_string(file_path)
         .map_err(|e| format!("ファイル読み込みエラー: {}", e))?;
 
@@ -22,19 +29,26 @@ pub fn split_polygon_from_file(file_path: &Path) -> Result<Vec<Quad>, String> {
         .parse()
         .map_err(|e| format!("GeoJSONパースエラー: {}", e))?;
 
-    let polygons = extract_polygons(&geojson_data)?;
+    // ルート直下の "name": "建築物標高" なども保持する
+    let foreign_members = match &geojson_data {
+        GeoJson::FeatureCollection(c) => c.foreign_members.clone(),
+        _ => None,
+    };
+
+    let polygons = extract_polygons_with_props(&geojson_data)?;
 
     let mut all_quads = Vec::new();
-    for polygon in polygons {
-        let quads = compute_quad_mesh(&polygon)?;
+    for item in polygons {
+        // ポリゴンごとに分割し、元の属性を渡す
+        let quads = compute_quad_mesh(&item.ring, &item.properties)?;
         all_quads.extend(quads);
     }
 
-    Ok(all_quads)
+    Ok((all_quads, foreign_members))
 }
 
 /// 多角形（外周リング）を耳切り法で三角形化し、各三角形を3つの四角形に分割する
-fn compute_quad_mesh(polygon: &[Point]) -> Result<Vec<Quad>, String> {
+fn compute_quad_mesh(polygon: &[Point], original_props: &Option<JsonObject>) -> Result<Vec<Quad>, String> {
     // GeoJSONの末尾重複点（始点と同じ終点）を除去
     let mut ring = polygon.to_vec();
     if ring.len() > 1 {
@@ -83,12 +97,15 @@ fn compute_quad_mesh(polygon: &[Point]) -> Result<Vec<Quad>, String> {
         // 3つの四角形（反時計回り・時計回りの順序を統一）
         quads.push(Quad {
             vertices: [a, m_ab, g, m_ca],
+            properties: original_props.clone(),
         });
         quads.push(Quad {
             vertices: [b, m_bc, g, m_ab],
+            properties: original_props.clone(),
         });
         quads.push(Quad {
             vertices: [c, m_ca, g, m_bc],
+            properties: original_props.clone(),
         });
     }
 
@@ -103,22 +120,22 @@ fn midpoint(p1: Point, p2: Point) -> Point {
 }
 
 // --- GeoJSON抽出処理 ---
-fn extract_polygons(geojson: &GeoJson) -> Result<Vec<Vec<Point>>, String> {
+fn extract_polygons_with_props(geojson: &GeoJson) -> Result<Vec<PolygonWithProps>, String> {
     let mut result = Vec::new();
     match geojson {
         GeoJson::FeatureCollection(c) => {
             for f in &c.features {
                 if let Some(geom) = &f.geometry {
-                    collect_from_geometry(geom, &mut result);
+                    collect_from_geometry(geom, &f.properties, &mut result);
                 }
             }
         }
         GeoJson::Feature(f) => {
             if let Some(geom) = &f.geometry {
-                collect_from_geometry(geom, &mut result);
+                collect_from_geometry(geom, &f.properties, &mut result);
             }
         }
-        GeoJson::Geometry(geom) => collect_from_geometry(geom, &mut result),
+        GeoJson::Geometry(geom) => collect_from_geometry(geom, &None, &mut result),
     }
     if result.is_empty() {
         return Err("GeoJSON内に有効なPolygonデータが見つかりません".into());
@@ -126,27 +143,31 @@ fn extract_polygons(geojson: &GeoJson) -> Result<Vec<Vec<Point>>, String> {
     Ok(result)
 }
 
-fn collect_from_geometry(geom: &Geometry, result: &mut Vec<Vec<Point>>) {
+fn collect_from_geometry(geom: &Geometry, props: &Option<JsonObject>, result: &mut Vec<PolygonWithProps>,) {
     match &geom.value {
         Value::Polygon(rings) => {
             if let Some(exterior) = rings.first() {
-                result.push(
-                    exterior
-                        .iter()
-                        .map(|c| Point { x: c[0], y: c[1] })
-                        .collect(),
-                );
+                let ring: Vec<Point> = exterior
+                    .iter()
+                    .map(|c| Point { x: c[0], y: c[1] })
+                    .collect();
+                result.push(PolygonWithProps {
+                    ring,
+                    properties: props.clone(),
+                });
             }
         }
         Value::MultiPolygon(polys) => {
             for rings in polys {
                 if let Some(exterior) = rings.first() {
-                    result.push(
+                    result.push(PolygonWithProps {
+                        ring:
                         exterior
                             .iter()
                             .map(|c| Point { x: c[0], y: c[1] })
                             .collect(),
-                    );
+                        properties: props.clone(),
+                    });
                 }
             }
         }
@@ -155,7 +176,7 @@ fn collect_from_geometry(geom: &Geometry, result: &mut Vec<Vec<Point>>) {
 }
 
 /// 分割後の四角形リストをGeoJSONファイルとして保存する
-pub fn save_quads_as_geojson(quads: &[Quad], output_path: &Path) -> Result<(), String> {
+pub fn save_quads_as_geojson(quads: &[Quad],foreign_members: Option<JsonObject>, output_path: &Path) -> Result<(), String> {
     let mut features = Vec::with_capacity(quads.len());
 
     for (index, quad) in quads.iter().enumerate() {
@@ -171,7 +192,9 @@ pub fn save_quads_as_geojson(quads: &[Quad], output_path: &Path) -> Result<(), S
         ];
 
         // 各四角形に連番IDなどのプロパティを付与（QGIS等での確認に便利）
-        let mut properties = JsonObject::new();
+        // let mut properties = JsonObject::new();
+        // ★元の属性をコピーし、そこに quad_id を追加する
+        let mut properties = quad.properties.clone().unwrap_or_else(JsonObject::new);
         properties.insert("quad_id".to_string(), JsonValue::from(index));
 
         let feature = Feature {
@@ -188,7 +211,7 @@ pub fn save_quads_as_geojson(quads: &[Quad], output_path: &Path) -> Result<(), S
     let collection = FeatureCollection {
         bbox: None,
         features,
-        foreign_members: None,
+        foreign_members,
     };
 
     // GeoJSON文字列へシリアライズ（整形出力）

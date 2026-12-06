@@ -1,42 +1,16 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-// 1. 先頭にモジュール宣言を1行追加
-mod geojson_splitter;
+pub mod geojson_splitter;
 mod polygon_splitter;
 mod commands;
 use polygon_splitter::Quad;
-use serde::Serialize;
+// use serde::Serialize;
 use chrono::Local;
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Manager, Emitter};
-use std::{thread, time::Duration};
-use tokio::time::sleep;
-
-#[tauri::command]
-// async fn start_process(app: AppHandle) -> Result<(), String> {
-async fn process_message(app: AppHandle) -> Result<(), String> {
-    // 進行状況をイベントとして送信
-    // 1. 読み込みメッセージ
-    app.emit(
-        "progress-message",
-        "建物データが普通建物・堅ろう建物・無壁舎建物に分割されました．",
-    )
-    .map_err(|e| e.to_string())?;
-
-    // 1秒待機
-    thread::sleep(Duration::from_secs(1));
-
-    app.emit(
-        "progress-message",
-        "普通建物に傾斜屋根をかける場合は四角形分割を行なって下さい．普通建物に傾斜屋根をかけない場合はファイル出力に進んでください．なお，COLLADAファイル以外で出力する場合は三角メッシュに分割して下さい。",
-    )
-    .map_err(|e| e.to_string())?;
-
-    Ok(())
-}
+use tauri::Manager;
 
 #[tauri::command]
 fn process_futsu_geojson(app: tauri::AppHandle) -> Result<Vec<Quad>, String> {
@@ -71,33 +45,115 @@ fn process_futsu_geojson(app: tauri::AppHandle) -> Result<Vec<Quad>, String> {
         .ok_or_else(|| "「*_futsu.geojson」が見つかりません".to_string())?;
 
     // 3. 見つかったファイルのパスをサブルーチンに渡す
-    polygon_splitter::split_polygon_from_file(&target_file)
-}
+    let (all_quads, foreign_members) = polygon_splitter::split_polygon_from_file(&target_file)
+        .map_err(|e| e.to_string())?;
 
-// ステップ1: 建物データの分割処理
-#[tauri::command]
-async fn split_buildings(app: AppHandle) -> Result<String, String> {
-    // 途中の進捗をイベントで通知
-    app.emit(
-        "progress-message",
-        "建物データが普通建物・堅ろう建物・無壁舎建物に分割されました．",
+    // 4. 分割後のファイルを保存する
+    polygon_splitter::save_quads_as_geojson(
+        &all_quads,
+        foreign_members,
+        &app_data_dir.join("futsu_quads.geojson"),
     )
     .map_err(|e| e.to_string())?;
 
-    // 実際の重い処理の代わり
-    sleep(Duration::from_secs(1)).await;
-
-    // 処理完了後、次に行うべき指示を戻り値として返す
-    Ok("普通建物に傾斜屋根をかける場合は四角形分割を行なって下さい．普通建物に傾斜屋根をかけない場合はファイル出力に進んでください．なお，COLLADAファイル以外で出力する場合は三角メッシュに分割して下さい。".to_string())
+    Ok(all_quads)
 }
 
-// ステップ2: 四角形分割処理（次のボタン用）
-#[tauri::command]
-async fn divide_quads(app: AppHandle) -> Result<String, String> {
-    app.emit("progress-message", "四角形分割を実行中...").map_err(|e| e.to_string())?;
-    sleep(Duration::from_secs(1)).await;
+// 三角形を表す構造体（フロントエンドに件数や頂点を返す場合）
+#[derive(serde::Serialize)]
+pub struct Triangle {
+    pub vertices: [[f64; 2]; 3],
+}
 
-    Ok("四角形分割が完了しました。ファイル出力に進んでください。".to_string())
+#[tauri::command]
+fn process_triangle_mesh(app: tauri::AppHandle) -> Result<Vec<Triangle>, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("AppDataディレクトリの取得に失敗: {}", e))?
+        .join("data");
+
+    // 1. 四角形分割済みのファイル（futsu_quads.geojson）があればそれを優先し、
+    //    なければ元の普通建物ファイル（*_futsu.geojson）を対象にする等の分岐処理を記述
+    let quads_file = app_data_dir.join("futsu_quads.geojson");
+    if !quads_file.exists() {
+        // TODO: 四角形を2つの三角形に分割する処理
+    } else {
+        // TODO: 元のポリゴンを三角メッシュ分割（earcutr クレート等）する処理
+    }
+
+    // 仮の戻り値（分割後の三角形リストを返す）
+    let triangles: Vec<Triangle> = Vec::new(); // TODO: 実際の三角形データを返す
+
+    // 2. 分割後のファイルを保存（例: futsu_triangles.geojson）
+    // save_triangles_as_geojson(&triangles, &app_data_dir.join("futsu_triangles.geojson"))?;
+
+    Ok(triangles)
+}
+
+#[tauri::command]
+fn export_3d_model(app: tauri::AppHandle, save_path: String, format: String) -> Result<(), String> {
+    // 3Dモデルのエクスポート処理をここに実装
+    // 例: format に応じて glTF, OBJ, STL などの形式で保存する
+    // save_3d_model(&app, &save_path, &format)?;
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("AppDataディレクトリの取得に失敗: {}", e))?
+        .join("data");
+
+    // ここで実際の3Dモデルデータを生成し、指定された save_path に保存する処理を実装
+    // 1. 形式に応じたバリデーション・入力ファイルの確認
+    match format.as_str() {
+        "dae" => {
+            // COLLADA (.dae) の変換処理
+            // TODO: app_data_dir 内のデータを読み込み、COLLADA XML を生成
+        } | "obj" | "stl" => {
+            // OBJ / STL は三角メッシュ分割が必要
+            let tri_file = app_data_dir.join("futsu_triangles.geojson");
+            if !tri_file.exists() {
+                return Err("三角メッシュ分割済みのファイルが見つかりません。先に三角メッシュ分割を実行してください。".to_string());
+            }
+            // TODO: tri_file 等を読み込み、OBJ または STL 形式で生成
+        } | _ => return Err(format!("未対応のファイル形式です: {}", format)),
+    }
+
+    // 2. 保存処理（save_path に書き込み）
+    // 2. 指定された save_path へファイルを書き出し（以下はダミー出力の例）
+    let dummy_output = format!("<!-- Exported as {} -->", format);
+    std::fs::write(&save_path, dummy_output).map_err(|e| format!("ファイルの保存に失敗しました: {}", e))?;
+
+    Ok(())
+    // Ok("3Dモデルの変換と保存が完了しました".to_string())
+}
+
+// --- React (TypeScript) から呼び出すための Tauri コマンド ---
+#[tauri::command]
+fn cmd_log_println(message: String) -> Result<(), String> {
+    write_log(&message)
+}
+
+#[tauri::command]
+fn cmd_log_create_new(message: String) -> Result<(), String> {
+    create_new_log(&message)
+}
+
+// Rust内で Goの log.println 感覚で使えるマクロ（追記・新規作成）
+#[macro_export]
+macro_rules! log_println {
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        let _ = $crate::write_log(&msg);
+    }};
+}
+
+// Rust内でログファイルを新規作成（上書きリセット）するマクロ
+#[macro_export]
+macro_rules! log_create_new {
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        let _ = $crate::create_new_log(&msg);
+    }};
 }
 
 // React側・Rust側の両方から共通で使うグローバルロック
@@ -170,37 +226,6 @@ pub fn create_new_log(message: &str) -> Result<(), String> {
     Ok(())
 }
 
-// Rust内で Goの log.println 感覚で使えるマクロ（追記・新規作成）
-#[macro_export]
-macro_rules! log_println {
-    ($($arg:tt)*) => {{
-        let msg = format!($($arg)*);
-        let _ = $crate::write_log(&msg);
-    }};
-}
-
-// Rust内でログファイルを新規作成（上書きリセット）するマクロ
-#[macro_export]
-macro_rules! log_create_new {
-    ($($arg:tt)*) => {{
-        let msg = format!($($arg)*);
-        let _ = $crate::create_new_log(&msg);
-    }};
-}
-
-// --- React (TypeScript) から呼び出すための Tauri コマンド ---
-#[tauri::command]
-fn cmd_log_println(message: String) -> Result<(), String> {
-    write_log(&message)
-}
-
-#[tauri::command]
-fn cmd_log_create_new(message: String) -> Result<(), String> {
-    create_new_log(&message)
-}
-
-
-
 // --- アプリケーションエントリーポイント ---
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -215,7 +240,8 @@ pub fn run() {
             cmd_log_create_new,
             geojson_splitter::split_geojson,
             process_futsu_geojson,
-            process_message
+            process_triangle_mesh,
+            export_3d_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
