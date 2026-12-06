@@ -15,13 +15,18 @@
     "opener:default",
     "dialog:default",
     "dialog:allow-open",
+    "dialog:allow-save",
     "fs:read-files",
     "fs:allow-read-text-file",
-    "fs:allow-write-text-file",
+    "fs:allow-write-file",
     "log:default",
     "fs:default",
     {
       "identifier": "fs:allow-mkdir",
+      "allow": [{ "path": "$APPDATA/**" }]
+    },
+    {
+      "identifier": "fs:allow-write-text-file",
       "allow": [{ "path": "$APPDATA/**" }]
     }
   ]
