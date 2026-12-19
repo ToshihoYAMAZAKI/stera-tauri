@@ -1,8 +1,14 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 pub mod geojson_splitter;
 mod polygon_splitter;
+mod triangle_spritter;
+mod mesh_exporter;
+mod sloped_roof_exporter;
+mod terrain_builder;
 mod commands;
 use polygon_splitter::Quad;
+use triangle_spritter::Triangle;
+use sloped_roof_exporter::LandUseRule;
 // use serde::Serialize;
 use chrono::Local;
 use std::fs;
@@ -59,12 +65,6 @@ fn process_futsu_geojson(app: tauri::AppHandle) -> Result<Vec<Quad>, String> {
     Ok(all_quads)
 }
 
-// 三角形を表す構造体（フロントエンドに件数や頂点を返す場合）
-#[derive(serde::Serialize)]
-pub struct Triangle {
-    pub vertices: [[f64; 2]; 3],
-}
-
 #[tauri::command]
 fn process_triangle_mesh(app: tauri::AppHandle) -> Result<Vec<Triangle>, String> {
     let app_data_dir = app
@@ -73,58 +73,126 @@ fn process_triangle_mesh(app: tauri::AppHandle) -> Result<Vec<Triangle>, String>
         .map_err(|e| format!("AppDataディレクトリの取得に失敗: {}", e))?
         .join("data");
 
-    // 1. 四角形分割済みのファイル（futsu_quads.geojson）があればそれを優先し、
-    //    なければ元の普通建物ファイル（*_futsu.geojson）を対象にする等の分岐処理を記述
-    let quads_file = app_data_dir.join("futsu_quads.geojson");
-    if !quads_file.exists() {
-        // TODO: 四角形を2つの三角形に分割する処理
-    } else {
-        // TODO: 元のポリゴンを三角メッシュ分割（earcutr クレート等）する処理
-    }
-
-    // 仮の戻り値（分割後の三角形リストを返す）
-    let triangles: Vec<Triangle> = Vec::new(); // TODO: 実際の三角形データを返す
-
-    // 2. 分割後のファイルを保存（例: futsu_triangles.geojson）
-    // save_triangles_as_geojson(&triangles, &app_data_dir.join("futsu_triangles.geojson"))?;
-
-    Ok(triangles)
+    // 3種類の建物（普通・堅ろう・無壁舎）を一括で三角メッシュ分割し、all_triangles.geojson に保存
+    triangle_spritter::process_all_buildings_to_triangles(&app_data_dir)
 }
 
 #[tauri::command]
-fn export_3d_model(app: tauri::AppHandle, save_path: String, format: String) -> Result<(), String> {
-    // 3Dモデルのエクスポート処理をここに実装
-    // 例: format に応じて glTF, OBJ, STL などの形式で保存する
-    // save_3d_model(&app, &save_path, &format)?;
+fn export_3d_model(
+    app: tauri::AppHandle,
+    save_path: String,
+    format: String,
+    epsg: Option<String>,
+    roof_type: Option<String>,
+    roof_slope_ratio: Option<f64>,
+    enable_land_use_color: Option<bool>,
+    include_unassigned_land_use: Option<bool>,
+    land_use_rules: Option<Vec<LandUseRule>>,
+) -> Result<String, String> {
     let app_data_dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("AppDataディレクトリの取得に失敗: {}", e))?
         .join("data");
 
-    // ここで実際の3Dモデルデータを生成し、指定された save_path に保存する処理を実装
-    // 1. 形式に応じたバリデーション・入力ファイルの確認
     match format.as_str() {
-        "dae" => {
-            // COLLADA (.dae) の変換処理
-            // TODO: app_data_dir 内のデータを読み込み、COLLADA XML を生成
-        } | "obj" | "stl" => {
-            // OBJ / STL は三角メッシュ分割が必要
-            let tri_file = app_data_dir.join("futsu_triangles.geojson");
+        "dae" | "gml" | "ifc" => {
+            // 傾斜屋根ありルート（普通建物は futsu_quads.geojson、堅ろう・無壁舎は元ファイルを使用）
+            let epsg_code = epsg.unwrap_or_else(|| "EPSG:6675".to_string());
+            let r_type = roof_type.unwrap_or_else(|| "gable".to_string());
+            let slope = roof_slope_ratio.unwrap_or(0.25);
+            let use_lu_color = enable_land_use_color.unwrap_or(false);
+            let include_unassigned = include_unassigned_land_use.unwrap_or(true);
+            let rules = land_use_rules.unwrap_or_default();
+
+            sloped_roof_exporter::export_sloped_roof_3d(
+                &app_data_dir,
+                &save_path,
+                &format,
+                &epsg_code,
+                &r_type,
+                slope,
+                use_lu_color,
+                include_unassigned,
+                &rules,
+            )
+        }
+        "obj" | "dxf" => {
+            // 傾斜屋根なしルート（全建物を三角メッシュ化した all_triangles.geojson を使用）
+            let tri_file = app_data_dir.join("all_triangles.geojson");
             if !tri_file.exists() {
-                return Err("三角メッシュ分割済みのファイルが見つかりません。先に三角メッシュ分割を実行してください。".to_string());
+                return Err(
+                    "三角メッシュ分割済みのファイルが見つかりません。先に「全てを三角メッシュに分割」を実行してください。"
+                    .to_string(),
+                );
             }
-            // TODO: tri_file 等を読み込み、OBJ または STL 形式で生成
-        } | _ => return Err(format!("未対応のファイル形式です: {}", format)),
+            // OBJ / DXF の実際の3D書き出しを実行
+            mesh_exporter::export_triangles_to_3d(&tri_file, &save_path, &format)
+        }
+        _ => return Err(format!("未対応のファイル形式です: {}", format)),
+    }
+    // let dummy_output = format!("<!-- Exported as {} -->", format);
+    // std::fs::write(&save_path, dummy_output)
+    //     .map_err(|e| format!("ファイルの保存に失敗しました: {}", e))?;
+
+    // Ok("3Dモデルの変換と保存が完了しました".to_string())
+}
+
+#[tauri::command]
+fn generate_terrain_mesh(
+    app_handle: tauri::AppHandle,
+    input_path: String,
+    grid_step_m: f64,
+    clip_to_buildings: bool,
+    epsg: Option<String>,
+) -> Result<terrain_builder::TerrainSummary, String> {
+    let app_data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("data");
+    let epsg_code = epsg.unwrap_or_else(|| "EPSG:6675".to_string());
+    terrain_builder::build_terrain_auto(
+        &input_path,
+        &app_data_dir,
+        grid_step_m,
+        clip_to_buildings,
+        &epsg_code,
+    )
+}
+
+#[tauri::command]
+fn clear_working_files(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("AppDataディレクトリの取得に失敗しました: {}", e))?
+        .join("data");
+
+    if !data_dir.exists() {
+        return Ok(());
     }
 
-    // 2. 保存処理（save_path に書き込み）
-    // 2. 指定された save_path へファイルを書き出し（以下はダミー出力の例）
-    let dummy_output = format!("<!-- Exported as {} -->", format);
-    std::fs::write(&save_path, dummy_output).map_err(|e| format!("ファイルの保存に失敗しました: {}", e))?;
+    let entries = fs::read_dir(&data_dir)
+        .map_err(|e| format!("作業フォルダの読み込みに失敗しました: {}", e))?;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+
+            // .geojson ファイル、または地形メッシュデータ (terrain_grid.json) を削除
+            if file_name.ends_with(".geojson") || file_name == "terrain_grid.json" {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("ファイル削除に失敗しました ({}): {}", file_name, e))?;
+            }
+        }
+    }
 
     Ok(())
-    // Ok("3Dモデルの変換と保存が完了しました".to_string())
 }
 
 // --- React (TypeScript) から呼び出すための Tauri コマンド ---
@@ -242,6 +310,8 @@ pub fn run() {
             process_futsu_geojson,
             process_triangle_mesh,
             export_3d_model,
+            clear_working_files,
+            generate_terrain_mesh,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
