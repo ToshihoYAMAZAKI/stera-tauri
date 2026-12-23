@@ -26,6 +26,9 @@ struct PolygonWithHoles {
 
 // AppData/data 内の 3種類の建物ファイル（普通・堅ろう・無壁舎）をすべて読み込み、三角メッシュに分割して保存する
 pub fn process_all_buildings_to_triangles(app_data_dir: &Path) -> Result<Vec<Triangle>, String> {
+    // 地形グリッドが生成済みであれば読み込む（標高未設定建物の自動接地に使用）
+    let terrain_grid = crate::terrain_builder::load_terrain_grid(app_data_dir)?;
+
     let targets = [
         ("_futsu.geojson", "普通建物"),
         ("_kenrou.geojson", "堅ろう建物"),
@@ -39,7 +42,7 @@ pub fn process_all_buildings_to_triangles(app_data_dir: &Path) -> Result<Vec<Tri
         // 該当する最新ファイルを探す（対象建物が0件でファイルがない場合はスキップ）
         if let Some(target_file) = find_latest_file_with_suffix(app_data_dir, suffix)? {
             let (tris, foreign_members) =
-                split_polygon_file_to_triangles(&target_file, building_type)?;
+                split_polygon_file_to_triangles(&target_file, building_type, terrain_grid.as_ref())?;
             all_triangles.extend(tris);
 
             if merged_foreign_members.is_none() {
@@ -87,10 +90,43 @@ fn find_latest_file_with_suffix(dir: &Path, suffix: &str) -> Result<Option<PathB
     Ok(latest)
 }
 
+/// 建物の外周ポリゴン（exterior）から地形グリッド上の最低地盤高を算出し、properties["標高"] に補完する
+fn apply_ground_elevation_to_props(
+    exterior: &[Point],
+    props: &mut JsonObject,
+    terrain_grid: Option<&crate::terrain_builder::TerrainGridData>,
+) {
+    let Some(grid) = terrain_grid else {
+        return;
+    };
+
+    // すでに有効な「標高」または「elevation」が入っている場合は上書きしない
+    let has_valid_elev = ["標高", "elevation"]
+        .iter()
+        .find_map(|k| {
+            props.get(*k).and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+        })
+        .map(|z| z.is_finite())
+        .unwrap_or(false);
+
+    if has_valid_elev {
+        return;
+    }
+
+    let footprint_pts: Vec<[f64; 2]> = exterior.iter().map(|p| [p.x, p.y]).collect();
+    if let Some(ground_z) = grid.sample_footprint_ground_z(&footprint_pts) {
+        props.insert("標高".to_string(), JsonValue::from(ground_z));
+    }
+}
+
 // 単一のGeoJSONファイルを読み込み、三角形リストに変換する
 pub fn split_polygon_file_to_triangles(
     file_path: &Path,
     building_type: &str,
+    terrain_grid: Option<&crate::terrain_builder::TerrainGridData>,
 ) -> Result<(Vec<Triangle>, Option<JsonObject>), String> {
     let content = fs::read_to_string(file_path)
         .map_err(|e| format!("ファイル読み込みエラー ({:?}): {}", file_path, e))?;
@@ -108,11 +144,14 @@ pub fn split_polygon_file_to_triangles(
     let mut triangles = Vec::new();
 
     for poly in polygons {
-        // 元の属性に建物種別を念のため補完（既に「種別」があればそのまま維持）
+        // 元の属性に建物種別を補完
         let mut props = poly.properties.unwrap_or_else(JsonObject::new);
         props
             .entry("building_category".to_string())
             .or_insert_with(|| JsonValue::from(building_type));
+
+        // 三角形分割前に、元ポリゴン全体の最低地盤高を算出して全三角形に共通の「標高」を付与
+        apply_ground_elevation_to_props(&poly.exterior, &mut props, terrain_grid);
 
         let tris = compute_triangle_mesh(&poly.exterior, &poly.holes, Some(props))?;
         triangles.extend(tris);

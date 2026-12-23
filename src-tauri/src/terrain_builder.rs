@@ -19,7 +19,103 @@ pub struct TerrainGridData {
     pub origin_x: f64,
     pub origin_y: f64,
     pub cell_size: f64,
-    pub elevations: Vec<f64>, // rows * cols (NaN = 欠損/水域)
+    pub elevations: Vec<Option<f64>>, // rows * cols
+    #[serde(default)]
+    pub is_water: Vec<bool>,          // rows * cols (true = 水域セル)
+}
+
+impl TerrainGridData {
+    /// 指定座標 (x, y) の地形標高を双線形補間で取得する（範囲外・欠損セルは None）
+        pub fn sample_elevation(&self, x: f64, y: f64) -> Option<f64> {
+        if self.cols < 2 || self.rows < 2 || self.cell_size <= 0.0 {
+            return None;
+        }
+
+        let fx = (x - self.origin_x) / self.cell_size;
+        let fy = (y - self.origin_y) / self.cell_size;
+
+        if fx < 0.0 || fy < 0.0 || fx > (self.cols - 1) as f64 || fy > (self.rows - 1) as f64 {
+            return None;
+        }
+
+        let c0 = (fx.floor() as usize).min(self.cols - 2);
+        let r0 = (fy.floor() as usize).min(self.rows - 2);
+        let c1 = c0 + 1;
+        let r1 = r0 + 1;
+
+        let tx = (fx - c0 as f64).clamp(0.0, 1.0);
+        let ty = (fy - r0 as f64).clamp(0.0, 1.0);
+
+        let z00 = self.elevations[r0 * self.cols + c0];
+        let z10 = self.elevations[r0 * self.cols + c1];
+        let z01 = self.elevations[r1 * self.cols + c0];
+        let z11 = self.elevations[r1 * self.cols + c1];
+
+        match (z00, z10, z01, z11) {
+            (Some(v00), Some(v10), Some(v01), Some(v11)) => {
+                let z0 = v00 * (1.0 - tx) + v10 * tx;
+                let z1 = v01 * (1.0 - tx) + v11 * tx;
+                Some(z0 * (1.0 - ty) + z1 * ty)
+            }
+            _ => {
+                let valid: Vec<f64> = [z00, z10, z01, z11].into_iter().flatten().collect();
+                if valid.is_empty() {
+                    None
+                } else {
+                    Some(valid.iter().sum::<f64>() / valid.len() as f64)
+                }
+            }
+        }
+    }
+
+
+    /// ポリゴン頂点群および重心の標高をサンプリングし、地面から浮かないよう最低標高を返す
+    pub fn sample_footprint_ground_z(&self, pts: &[[f64; 2]]) -> Option<f64> {
+        if pts.is_empty() {
+            return None;
+        }
+        let mut min_z = f64::INFINITY;
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+
+        for p in pts {
+            sum_x += p[0];
+            sum_y += p[1];
+            if let Some(z) = self.sample_elevation(p[0], p[1]) {
+                if z < min_z {
+                    min_z = z;
+                }
+            }
+        }
+
+        // 重心点も合わせてサンプリング
+        let cx = sum_x / pts.len() as f64;
+        let cy = sum_y / pts.len() as f64;
+        if let Some(cz) = self.sample_elevation(cx, cy) {
+            if cz < min_z {
+                min_z = cz;
+            }
+        }
+
+        if min_z.is_finite() {
+            Some(min_z)
+        } else {
+            None
+        }
+    }
+}
+
+/// AppData の terrain_grid.json を構造体として読み込む（存在しない場合は Ok(None)）
+pub fn load_terrain_grid(app_data_dir: &Path) -> Result<Option<TerrainGridData>, String> {
+    let path = app_data_dir.join("terrain_grid.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("terrain_grid.json 読み込みエラー: {}", e))?;
+    let grid: TerrainGridData = serde_json::from_str(&content)
+        .map_err(|e| format!("terrain_grid.json パースエラー: {}", e))?;
+    Ok(Some(grid))
 }
 
 /// 拡張子に応じて GeoJSON または 基盤地図情報 DEM XML を自動判別して地形メッシュを生成
@@ -192,9 +288,10 @@ pub fn build_terrain_from_points(
     let cols = (((max_x - min_x) / step).ceil() as usize).max(2);
     let rows = (((max_y - min_y) / step).ceil() as usize).max(2);
 
-    // 逆距離加重法（IDW）でグリッドに標高を割り当て
-    let mut elevations = vec![f64::NAN; rows * cols];
-    let search_radius_sq = (step * 2.5).powi(2);
+    // 1. 陸地セルの補間（元データ点の近傍 step * 1.6 以内を陸地とみなす）
+    let mut elevations: Vec<Option<f64>> = vec![None; rows * cols];
+    let mut is_water: Vec<bool> = vec![false; rows * cols];
+    let land_radius_sq = (step * 1.6).powi(2);
 
     for r in 0..rows {
         let gy = min_y + (r as f64) * step;
@@ -212,7 +309,7 @@ pub fn build_terrain_from_points(
                     z_sum = p[2];
                     break;
                 }
-                if d2 <= search_radius_sq {
+                if d2 <= land_radius_sq {
                     let w = 1.0 / d2;
                     w_sum += w;
                     z_sum += w * p[2];
@@ -220,7 +317,71 @@ pub fn build_terrain_from_points(
             }
 
             if w_sum > 0.0 {
-                elevations[r * cols + c] = z_sum / w_sum;
+                let val = z_sum / w_sum;
+                if val.is_finite() {
+                    elevations[r * cols + c] = Some(val);
+                    is_water[r * cols + c] = false;
+                }
+            } else {
+                // 元データが無い箇所は水域セルとしてマーク
+                is_water[r * cols + c] = true;
+            }
+        }
+    }
+
+    // 2. 水域セルの水位補間（周囲の陸地セルのうち低い方の標高を優先して水面高さを算出）
+    let land_samples: Vec<[f64; 3]> = (0..rows)
+        .flat_map(|r| {
+            let gy = min_y + (r as f64) * step;
+            let elev_ref = &elevations;
+            let water_ref = &is_water;
+            (0..cols).filter_map(move |c| {
+                let idx = r * cols + c;
+                if !water_ref[idx] {
+                    elev_ref[idx].map(|z| [min_x + (c as f64) * step, gy, z])
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    if !land_samples.is_empty() {
+        let fallback_min_z = land_samples
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::INFINITY, f64::min);
+
+        for r in 0..rows {
+            let gy = min_y + (r as f64) * step;
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if is_water[idx] {
+                    let gx = min_x + (c as f64) * step;
+                    // 最も近い陸地12点を抽出
+                    let mut near: Vec<(f64, f64)> = land_samples
+                        .iter()
+                        .map(|p| {
+                            let d2 = (p[0] - gx).powi(2) + (p[1] - gy).powi(2);
+                            (d2, p[2])
+                        })
+                        .collect();
+                    near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    near.truncate(12);
+
+                    // 岸辺の低い方の標高（下位半分）から水面高さを決定（陸地よりわずかに下げる）
+                    near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                    let take_n = (near.len() / 2).max(1);
+                    let avg_shore_z =
+                        near.iter().take(take_n).map(|x| x.1).sum::<f64>() / (take_n as f64);
+
+                    let water_z = if avg_shore_z.is_finite() {
+                        (avg_shore_z - 0.15).max(fallback_min_z - 0.5)
+                    } else {
+                        fallback_min_z
+                    };
+                    elevations[idx] = Some(water_z);
+                }
             }
         }
     }
@@ -232,20 +393,23 @@ pub fn build_terrain_from_points(
         origin_y: min_y,
         cell_size: step,
         elevations,
+        is_water,
     };
 
     // 統計計算と三角形数のカウント
     let mut min_z = f64::INFINITY;
     let mut max_z = f64::NEG_INFINITY;
     let mut valid_pts = 0usize;
-    for &z in &grid.elevations {
-        if z.is_finite() {
-            valid_pts += 1;
-            if z < min_z {
-                min_z = z;
-            }
-            if z > max_z {
-                max_z = z;
+    for z_opt in &grid.elevations {
+        if let Some(z) = z_opt {
+            if z.is_finite() {
+                valid_pts += 1;
+                if *z < min_z {
+                    min_z = *z;
+                }
+                if *z > max_z {
+                    max_z = *z;
+                }
             }
         }
     }
@@ -263,14 +427,24 @@ pub fn build_terrain_from_points(
             let z10 = grid.elevations[r * cols + (c + 1)];
             let z01 = grid.elevations[(r + 1) * cols + c];
             let z11 = grid.elevations[(r + 1) * cols + (c + 1)];
-            if z00.is_finite() && z10.is_finite() && z01.is_finite() {
+            if z00.is_some() && z10.is_some() && z01.is_some() {
                 tri_count += 1;
             }
-            if z10.is_finite() && z11.is_finite() && z01.is_finite() {
+            if z10.is_some() && z11.is_some() && z01.is_some() {
                 tri_count += 1;
             }
         }
     }
+
+    // AppDataに保存（古い地形ファイルが残っていれば先に削除して完全に置き換える）
+    fs::create_dir_all(app_data_dir).map_err(|e| e.to_string())?;
+    let terrain_out_path = app_data_dir.join("terrain_grid.json");
+    if terrain_out_path.exists() {
+        let _ = fs::remove_file(&terrain_out_path);
+    }
+    let save_json = serde_json::to_string(&grid).map_err(|e| e.to_string())?;
+    fs::write(&terrain_out_path, save_json)
+        .map_err(|e| format!("地形データの保存に失敗しました: {}", e))?;
 
     // AppDataに保存（3D書き出し時に参照）
     fs::create_dir_all(app_data_dir).map_err(|e| e.to_string())?;
@@ -487,6 +661,81 @@ fn load_building_bbox(app_data_dir: &Path, buffer_m: f64) -> Option<[f64; 4]> {
     }
 }
 
+pub struct TerrainAndWaterTriangles {
+    pub land_tris: Vec<[[f64; 3]; 3]>,
+    pub water_tris: Vec<[[f64; 3]; 3]>,
+}
+
+/// AppData の terrain_grid.json を読み込み、陸地三角形と水面三角形を分けて返す
+pub fn load_terrain_and_water_triangles(
+    app_data_dir: &Path,
+) -> Result<Option<TerrainAndWaterTriangles>, String> {
+    let path = app_data_dir.join("terrain_grid.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("terrain_grid.json 読み込みエラー: {}", e))?;
+    let grid: TerrainGridData = serde_json::from_str(&content)
+        .map_err(|e| format!("terrain_grid.json パースエラー: {}", e))?;
+
+    let mut land_tris = Vec::new();
+    let mut water_tris = Vec::new();
+
+    for r in 0..grid.rows.saturating_sub(1) {
+        let y0 = grid.origin_y + (r as f64) * grid.cell_size;
+        let y1 = grid.origin_y + ((r + 1) as f64) * grid.cell_size;
+
+        for c in 0..grid.cols.saturating_sub(1) {
+            let x0 = grid.origin_x + (c as f64) * grid.cell_size;
+            let x1 = grid.origin_x + ((c + 1) as f64) * grid.cell_size;
+
+            let i00 = r * grid.cols + c;
+            let i10 = r * grid.cols + (c + 1);
+            let i01 = (r + 1) * grid.cols + c;
+            let i11 = (r + 1) * grid.cols + (c + 1);
+
+            let w00 = grid.is_water.get(i00).copied().unwrap_or(false);
+            let w10 = grid.is_water.get(i10).copied().unwrap_or(false);
+            let w01 = grid.is_water.get(i01).copied().unwrap_or(false);
+            let w11 = grid.is_water.get(i11).copied().unwrap_or(false);
+
+            if let (Some(v00), Some(v10), Some(v01)) =
+                (grid.elevations[i00], grid.elevations[i10], grid.elevations[i01])
+            {
+                let tri = [[x0, y0, v00], [x1, y0, v10], [x0, y1, v01]];
+                // 3頂点のうち2点以上が水域なら水面三角形、それ以外は陸地三角形
+                if (w00 as u8 + w10 as u8 + w01 as u8) >= 2 {
+                    water_tris.push(tri);
+                } else {
+                    land_tris.push(tri);
+                }
+            }
+
+            if let (Some(v10), Some(v11), Some(v01)) =
+                (grid.elevations[i10], grid.elevations[i11], grid.elevations[i01])
+            {
+                let tri = [[x1, y0, v10], [x1, y1, v11], [x0, y1, v01]];
+                if (w10 as u8 + w11 as u8 + w01 as u8) >= 2 {
+                    water_tris.push(tri);
+                } else {
+                    land_tris.push(tri);
+                }
+            }
+        }
+    }
+
+    if land_tris.is_empty() && water_tris.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(TerrainAndWaterTriangles {
+            land_tris,
+            water_tris,
+        }))
+    }
+}
+
 /// AppData の terrain_grid.json を読み込み、3D三角形リスト（反時計回り・上向き法線）を返す
 pub fn load_terrain_triangles(app_data_dir: &Path) -> Result<Option<Vec<[[f64; 3]; 3]>>, String> {
     let path = app_data_dir.join("terrain_grid.json");
@@ -499,7 +748,9 @@ pub fn load_terrain_triangles(app_data_dir: &Path) -> Result<Option<Vec<[[f64; 3
     let grid: TerrainGridData = serde_json::from_str(&content)
         .map_err(|e| format!("terrain_grid.json パースエラー: {}", e))?;
 
-    let mut tris = Vec::with_capacity((grid.rows.saturating_sub(1)) * (grid.cols.saturating_sub(1)) * 2);
+    let mut tris = Vec::with_capacity(
+        (grid.rows.saturating_sub(1)) * (grid.cols.saturating_sub(1)) * 2,
+    );
 
     for r in 0..grid.rows.saturating_sub(1) {
         let y0 = grid.origin_y + (r as f64) * grid.cell_size;
@@ -514,21 +765,11 @@ pub fn load_terrain_triangles(app_data_dir: &Path) -> Result<Option<Vec<[[f64; 3
             let z01 = grid.elevations[(r + 1) * grid.cols + c];
             let z11 = grid.elevations[(r + 1) * grid.cols + (c + 1)];
 
-            // 左下三角形 (p00 -> p10 -> p01 : 反時計回りで+Z法線)
-            if z00.is_finite() && z10.is_finite() && z01.is_finite() {
-                tris.push([
-                    [x0, y0, z00],
-                    [x1, y0, z10],
-                    [x0, y1, z01],
-                ]);
+            if let (Some(v00), Some(v10), Some(v01)) = (z00, z10, z01) {
+                tris.push([[x0, y0, v00], [x1, y0, v10], [x0, y1, v01]]);
             }
-            // 右上三角形 (p10 -> p11 -> p01 : 反時計回りで+Z法線)
-            if z10.is_finite() && z11.is_finite() && z01.is_finite() {
-                tris.push([
-                    [x1, y0, z10],
-                    [x1, y1, z11],
-                    [x0, y1, z01],
-                ]);
+            if let (Some(v10), Some(v11), Some(v01)) = (z10, z11, z01) {
+                tris.push([[x1, y0, v10], [x1, y1, v11], [x0, y1, v01]]);
             }
         }
     }
@@ -539,3 +780,4 @@ pub fn load_terrain_triangles(app_data_dir: &Path) -> Result<Option<Vec<[[f64; 3
         Ok(Some(tris))
     }
 }
+

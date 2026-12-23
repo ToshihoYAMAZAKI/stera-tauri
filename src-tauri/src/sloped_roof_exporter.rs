@@ -1,9 +1,10 @@
+// 普通建物・堅ろう建物・無壁舎のすべてに地形グリッド（terrain_grid.json）からの底面高さ自動補間を組み込んだ sloped_roof_exporter.rs の完全版コード
 use geojson::{Feature, GeoJson, Geometry, JsonObject, JsonValue, Value};
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use serde::Deserialize;
-use std::collections::HashMap;
 
 /// 3Dメッシュの面種別（CityGMLの意味付け・COLLADAの色分けに使用）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +120,7 @@ fn encode_ifc_string(s: &str) -> String {
 }
 
 /// 傾斜屋根ありルート（CityGML / IFC / COLLADA）のメインエントリポイント
+#[allow(clippy::too_many_arguments)]
 pub fn export_sloped_roof_3d(
     app_data_dir: &Path,
     save_path: &str,
@@ -129,6 +131,8 @@ pub fn export_sloped_roof_3d(
     enable_land_use_color: bool,
     include_unassigned_land_use: bool,
     land_use_rules: &[LandUseRule],
+    include_terrain: bool,
+    terrain_color: &str,
 ) -> Result<String, String> {
     let quads_path = app_data_dir.join("futsu_quads.geojson");
     if !quads_path.exists() {
@@ -140,28 +144,40 @@ pub fn export_sloped_roof_3d(
 
     let mut solids: Vec<BuildingSolid> = Vec::new();
 
+    // 地形グリッドが生成済みであれば読み込む（標高未設定建物の自動接地に使用）
+    let terrain_grid = crate::terrain_builder::load_terrain_grid(app_data_dir)?;
+
     // 1. 普通建物（futsu_quads.geojson）を読み込み、選択された屋根タイプで立体化
     solids.extend(load_futsu_quads_with_sloped_roof(
         &quads_path,
         roof_type,
         roof_slope_ratio,
+        terrain_grid.as_ref(),
     )?);
 
     // 2. 堅ろう建物（*_kenrou.geojson）を読み込み、陸屋根で立体化
     if let Some(kenrou_path) = find_latest_file_with_suffix(app_data_dir, "_kenrou.geojson")? {
-        solids.extend(load_flat_buildings(&kenrou_path, "堅ろう建物")?);
+        solids.extend(load_flat_buildings(
+            &kenrou_path,
+            "堅ろう建物",
+            terrain_grid.as_ref(),
+        )?);
     }
 
     // 3. 無壁舎（*_muhekisha.geojson）を読み込み、陸屋根で立体化
     if let Some(muhekisha_path) = find_latest_file_with_suffix(app_data_dir, "_muhekisha.geojson")? {
-        solids.extend(load_flat_buildings(&muhekisha_path, "無壁舎")?);
+        solids.extend(load_flat_buildings(
+            &muhekisha_path,
+            "無壁舎",
+            terrain_grid.as_ref(),
+        )?);
     }
 
     if solids.is_empty() {
         return Err("出力対象の建物データが見つませんでした。".to_string());
     }
 
-    // ★ 出力前に用途地域フィルタを適用する
+    // 出力前に用途地域フィルタを適用する
     let rules_map: HashMap<String, &LandUseRule> = land_use_rules
         .iter()
         .map(|r| (r.name.trim().to_string(), r))
@@ -173,19 +189,46 @@ pub fn export_sloped_roof_3d(
         return Err("フィルタ条件に一致する出力対象の建物がありません。".to_string());
     }
 
+    // 地形メッシュの読み込み（有効時のみ）
+    let terrain_tris = if include_terrain {
+        crate::terrain_builder::load_terrain_triangles(app_data_dir)?
+    } else {
+        None
+    };
+
     let out_path = Path::new(save_path);
     match format {
-        "dae" => write_collada(&solids, out_path, enable_land_use_color, &rules_map)?,
-        "gml" => write_citygml(&solids, out_path, epsg_code)?,
-        "ifc" => write_ifc(&solids, out_path, enable_land_use_color, &rules_map)?,
+       "dae" => write_collada(
+            &solids,
+            out_path,
+            enable_land_use_color,
+            &rules_map,
+            terrain_tris.as_deref(),
+            terrain_color,
+        )?,
+        "gml" => write_citygml(&solids, out_path, epsg_code, terrain_tris.as_deref())?,
+        "ifc" => write_ifc(
+            &solids,
+            out_path,
+            enable_land_use_color,
+            &rules_map,
+            terrain_tris.as_deref(),
+            terrain_color,
+        )?,
         _ => return Err(format!("未対応の出力形式です: {}", format)),
     }
 
+    let terrain_msg = match &terrain_tris {
+        Some(tris) => format!(" / 地形: {} 三角形", tris.len()),
+        None => String::new(),
+    };
+
     Ok(format!(
-        "{} 形式で3Dモデルを出力しました（{} ユニット / 屋根: {}）",
+        "{} 形式で3Dモデルを出力しました（{} ユニット / 屋根: {}{}）",
         format.to_uppercase(),
         solids.len(),
-        roof_type
+        roof_type,
+        terrain_msg
     ))
 }
 
@@ -213,11 +256,12 @@ fn find_latest_file_with_suffix(dir: &Path, suffix: &str) -> Result<Option<PathB
     Ok(latest)
 }
 
-/// futsu_quads.geojson の各四角形から、切妻屋根付きの3Dソリッドを生成する
+/// futsu_quads.geojson の各四角形から、指定された屋根形状付きの3Dソリッドを生成する
 fn load_futsu_quads_with_sloped_roof(
     path: &Path,
     roof_type: &str,
     roof_slope_ratio: f64,
+    terrain_grid: Option<&crate::terrain_builder::TerrainGridData>,
 ) -> Result<Vec<BuildingSolid>, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("futsu_quads.geojson 読み込みエラー: {}", e))?;
@@ -228,7 +272,13 @@ fn load_futsu_quads_with_sloped_roof(
     let mut result = Vec::new();
     if let GeoJson::FeatureCollection(fc) = geojson {
         for (idx, feature) in fc.features.iter().enumerate() {
-            if let Some(solid) = build_quad_solid_with_roof(feature, idx, roof_type, roof_slope_ratio) {
+            if let Some(solid) = build_quad_solid_with_roof(
+                feature,
+                idx,
+                roof_type,
+                roof_slope_ratio,
+                terrain_grid,
+            ) {
                 result.push(solid);
             }
         }
@@ -241,6 +291,7 @@ fn build_quad_solid_with_roof(
     idx: usize,
     roof_type: &str,
     roof_slope_ratio: f64,
+    terrain_grid: Option<&crate::terrain_builder::TerrainGridData>,
 ) -> Option<BuildingSolid> {
     let geom = feature.geometry.as_ref()?;
     let rings = match &geom.value {
@@ -259,12 +310,13 @@ fn build_quad_solid_with_roof(
         [ext[2][0], ext[2][1]],
         [ext[3][0], ext[3][1]],
     ];
-    let signed_area = (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1]) - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]);
+    let signed_area = (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1])
+        - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]);
     if signed_area < 0.0 {
         pts.reverse();
     }
 
-    // ★ 長辺が必ず辺 0-1 および辺 2-3 になるよう頂点順序を回転して正規化
+    // 長辺が必ず辺 0-1 および辺 2-3 になるよう頂点順序を回転して正規化
     let len01 = dist2d(pts[0], pts[1]);
     let len12 = dist2d(pts[1], pts[2]);
     if len12 > len01 {
@@ -273,7 +325,11 @@ fn build_quad_solid_with_roof(
     let long_len = dist2d(pts[0], pts[1]);
     let short_len = dist2d(pts[1], pts[2]);
 
-    let base_z = extract_number(&feature.properties, &["標高", "elevation"]).unwrap_or(0.0);
+    // 標高属性があれば優先し、無ければ地形グリッドから自動接地
+    let base_z = extract_number(&feature.properties, &["標高", "elevation"])
+        .or_else(|| terrain_grid.and_then(|g| g.sample_footprint_ground_z(&pts)))
+        .unwrap_or(0.0);
+
     let category: String = extract_string(&feature.properties, &["種別", "building_category"])
         .unwrap_or_else(|| "普通建物".to_string());
     let eave_h = determine_height(&feature.properties, &category);
@@ -300,7 +356,7 @@ fn build_quad_solid_with_roof(
     }
     .to_string();
 
-    // 底面4点 (b0..b3)、軒先4点 (e0..e3)、棟2点 (r0, r1)
+    // 底面4点 (b0..b3)、軒先4点 (e0..e3)
     let b0 = [pts[0][0], pts[0][1], base_z];
     let b1 = [pts[1][0], pts[1][1], base_z];
     let b2 = [pts[2][0], pts[2][1], base_z];
@@ -321,7 +377,6 @@ fn build_quad_solid_with_roof(
 
     match roof_type {
         "hip" => {
-            // 【寄棟屋根】棟の両端を内側に寄せ、4面の屋根スロープにする
             let m_left = midpoint(pts[3], pts[0]);
             let m_right = midpoint(pts[1], pts[2]);
             let inset = (short_len * 0.5).min(long_len * 0.35);
@@ -332,34 +387,28 @@ fn build_quad_solid_with_roof(
             let r0 = [ridge_a[0], ridge_a[1], ridge_z];
             let r1 = [ridge_b[0], ridge_b[1], ridge_z];
 
-            // 外壁4面
             faces.push(Face3D { vertices: vec![b0, b1, e1, e0], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b1, b2, e2, e1], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b2, b3, e3, e2], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b3, b0, e0, e3], kind: SurfaceKind::Wall });
 
-            // 寄棟4面（台形2面 + 三角2面）
             faces.push(Face3D { vertices: vec![e0, e1, r1, r0], kind: SurfaceKind::Roof });
             faces.push(Face3D { vertices: vec![e2, e3, r0, r1], kind: SurfaceKind::Roof });
             faces.push(Face3D { vertices: vec![e1, e2, r1], kind: SurfaceKind::Roof });
             faces.push(Face3D { vertices: vec![e3, e0, r0], kind: SurfaceKind::Roof });
         }
         "shed" => {
-            // 【片流れ屋根】辺 0-1 を低い軒、辺 2-3 を高い棟側とする
             let h2 = [pts[2][0], pts[2][1], ridge_z];
             let h3 = [pts[3][0], pts[3][1], ridge_z];
 
-            // 外壁4面（側面 1-2 と 3-0 は台形、背面 2-3 は高い壁）
             faces.push(Face3D { vertices: vec![b0, b1, e1, e0], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b1, b2, h2, e1], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b2, b3, h3, h2], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b3, b0, e0, h3], kind: SurfaceKind::Wall });
 
-            // 片流れ屋根1面
             faces.push(Face3D { vertices: vec![e0, e1, h2, h3], kind: SurfaceKind::Roof });
         }
         "flat" => {
-            // 【陸屋根】水平屋根
             faces.push(Face3D { vertices: vec![b0, b1, e1, e0], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b1, b2, e2, e1], kind: SurfaceKind::Wall });
             faces.push(Face3D { vertices: vec![b2, b3, e3, e2], kind: SurfaceKind::Wall });
@@ -368,7 +417,6 @@ fn build_quad_solid_with_roof(
             faces.push(Face3D { vertices: vec![e0, e1, e2, e3], kind: SurfaceKind::Roof });
         }
         _ => {
-            // 【切妻屋根（デフォルト）】
             let ridge_a = midpoint(pts[3], pts[0]);
             let ridge_b = midpoint(pts[1], pts[2]);
             let r0 = [ridge_a[0], ridge_a[1], ridge_z];
@@ -398,9 +446,12 @@ fn build_quad_solid_with_roof(
     })
 }
 
-
 /// 堅ろう建物・無壁舎ファイルを読み込み、陸屋根の3Dソリッドを生成する
-fn load_flat_buildings(path: &Path, default_category: &str) -> Result<Vec<BuildingSolid>, String> {
+fn load_flat_buildings(
+    path: &Path,
+    default_category: &str,
+    terrain_grid: Option<&crate::terrain_builder::TerrainGridData>,
+) -> Result<Vec<BuildingSolid>, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("ファイル読み込みエラー ({:?}): {}", path, e))?;
     let geojson: GeoJson = content
@@ -411,8 +462,7 @@ fn load_flat_buildings(path: &Path, default_category: &str) -> Result<Vec<Buildi
     if let GeoJson::FeatureCollection(fc) = geojson {
         for (idx, feature) in fc.features.iter().enumerate() {
             if let Some(geom) = &feature.geometry {
-                let base_z =
-                    extract_number(&feature.properties, &["標高", "elevation"]).unwrap_or(0.0);
+                let prop_elev = extract_number(&feature.properties, &["標高", "elevation"]);
                 let category = extract_string(&feature.properties, &["種別", "building_category"])
                     .unwrap_or_else(|| default_category.to_string());
                 let height = determine_height(&feature.properties, &category);
@@ -423,6 +473,15 @@ fn load_flat_buildings(path: &Path, default_category: &str) -> Result<Vec<Buildi
 
                 let polys = extract_polygon_rings(geom);
                 for (p_idx, rings) in polys.iter().enumerate() {
+                    // 標高属性があれば優先し、無ければ地形グリッドから外周フットプリントの最低標高で自動接地
+                    let base_z = prop_elev
+                        .or_else(|| {
+                            rings.first().and_then(|ext| {
+                                terrain_grid.and_then(|g| g.sample_footprint_ground_z(ext))
+                            })
+                        })
+                        .unwrap_or(0.0);
+
                     if let Some(faces) = build_flat_roof_faces(rings, base_z, base_z + height) {
                         let solid_id = if polys.len() > 1 {
                             format!("{}_p{}", id, p_idx)
@@ -531,20 +590,23 @@ fn build_flat_roof_faces(rings: &[Vec<[f64; 2]>], z0: f64, z1: f64) -> Option<Ve
 }
 
 // =======================================================================
-// 1. COLLADA (.dae) 出力
+// 1. COLLADA (.dae) 出力（建物 + 地形メッシュ対応）
 // =======================================================================
 fn write_collada(
     solids: &[BuildingSolid],
     output_path: &Path,
     enable_land_use_color: bool,
     rules_map: &HashMap<String, &LandUseRule>,
+    terrain_tris: Option<&[[[f64; 3]; 3]]>,
+    terrain_color: &str,
 ) -> Result<(), String> {
-    let (min_x, min_y) = compute_min_xy(solids);
+    let (min_x, min_y) = compute_min_xy_with_terrain(solids, terrain_tris);
     let file = File::create(output_path)
         .map_err(|e| format!("COLLADAファイル作成エラー ({:?}): {}", output_path, e))?;
     let mut w = BufWriter::new(file);
+    let [tr, tg, tb] = parse_hex_color(terrain_color);
 
-    // 1. XMLヘッダと <asset>
+    // 1. XMLヘッダと <library_effects>
     writeln!(
         w,
         r##"<?xml version="1.0" encoding="utf-8"?>
@@ -560,12 +622,12 @@ fn write_collada(
   <library_effects>
     <effect id="mat-roof-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>0.75 0.25 0.20 1.0</color></diffuse></lambert></technique></profile_COMMON></effect>
     <effect id="mat-wall-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>0.92 0.90 0.85 1.0</color></diffuse></lambert></technique></profile_COMMON></effect>
-    <effect id="mat-ground-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>0.40 0.40 0.40 1.0</color></diffuse></lambert></technique></profile_COMMON></effect>"##,
-        min_x, min_y
+    <effect id="mat-ground-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>0.40 0.40 0.40 1.0</color></diffuse></lambert></technique></profile_COMMON></effect>
+    <effect id="mat-terrain-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>{:.4} {:.4} {:.4} 1.0</color></diffuse></lambert></technique></profile_COMMON></effect>"##,
+        min_x, min_y, tr, tg, tb
     )
     .map_err(|e| format!("COLLADA書き込みエラー: {}", e))?;
 
-    // 2. 用途地域ごとのエフェクト定義を <library_effects> 内に書き出し
     let mut lu_mat_ids: HashMap<String, String> = HashMap::new();
     let mut sorted_rules: Vec<(&String, &&LandUseRule)> = rules_map.iter().collect();
     sorted_rules.sort_by_key(|(name, _)| *name);
@@ -586,13 +648,15 @@ fn write_collada(
         }
     }
 
+    // 2. <library_materials>
     writeln!(
         w,
         r##"  </library_effects>
   <library_materials>
     <material id="mat-roof" name="RoofMaterial"><instance_effect url="#mat-roof-fx"/></material>
     <material id="mat-wall" name="WallMaterial"><instance_effect url="#mat-wall-fx"/></material>
-    <material id="mat-ground" name="GroundMaterial"><instance_effect url="#mat-ground-fx"/></material>"##
+    <material id="mat-ground" name="GroundMaterial"><instance_effect url="#mat-ground-fx"/></material>
+    <material id="mat-terrain" name="TerrainMaterial"><instance_effect url="#mat-terrain-fx"/></material>"##
     )
     .map_err(|e| format!("COLLADA書き込みエラー: {}", e))?;
 
@@ -612,10 +676,11 @@ fn write_collada(
         }
     }
 
+    // 3. <library_geometries>（建物群）
     writeln!(w, "  </library_materials>\n  <library_geometries>")
         .map_err(|e| format!("COLLADA書き込みエラー: {}", e))?;
 
-    // 4. ジオメトリ出力
+    // ジオメトリ出力
     for (idx, solid) in solids.iter().enumerate() {
         let geom_id = format!("geom-{}", idx);
         let pos_id = format!("{}-positions", geom_id);
@@ -706,7 +771,53 @@ fn write_collada(
             .map_err(|e| format!("COLLADA書き込みエラー: {}", e))?;
     }
 
-    // 5. シーンノード出力（用途地域色分けが有効なら該当マテリアルをバインド）
+    // 4. 地形ジオメトリ（geom-terrain）出力
+    if let Some(tris) = terrain_tris {
+        let vertex_count = tris.len() * 3;
+        writeln!(
+            w,
+            r##"    <geometry id="geom-terrain" name="Terrain">
+      <mesh>
+        <source id="geom-terrain-positions">
+          <float_array id="geom-terrain-positions-array" count="{}">"##,
+            vertex_count * 3
+        )
+        .map_err(|e| format!("COLLADA地形書き込みエラー: {}", e))?;
+
+        for tri in tris {
+            for v in tri {
+                write!(w, "{:.4} {:.4} {:.4} ", v[0] - min_x, v[1] - min_y, v[2])
+                    .map_err(|e| format!("COLLADA地形書き込みエラー: {}", e))?;
+            }
+        }
+
+        writeln!(
+            w,
+            r##"</float_array>
+          <technique_common>
+            <accessor source="#geom-terrain-positions-array" count="{}" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="geom-terrain-vertices"><input semantic="POSITION" source="#geom-terrain-positions"/></vertices>
+        <triangles material="mat-terrain" count="{}">
+          <input semantic="VERTEX" source="#geom-terrain-vertices" offset="0"/>
+          <p>"##,
+            vertex_count,
+            tris.len()
+        )
+        .map_err(|e| format!("COLLADA地形書き込みエラー: {}", e))?;
+
+        for i in 0..vertex_count {
+            write!(w, "{} ", i).map_err(|e| format!("COLLADA地形書き込みエラー: {}", e))?;
+        }
+
+        writeln!(w, "</p>\n        </triangles>\n      </mesh>\n    </geometry>")
+            .map_err(|e| format!("COLLADA地形書き込みエラー: {}", e))?;
+    }
+
+    // 5. <library_visual_scenes>（建物ノード + 地形ノード）
     writeln!(
         w,
         r##"  </library_geometries>
@@ -751,11 +862,29 @@ fn write_collada(
         .map_err(|e| format!("COLLADA書き込みエラー: {}", e))?;
     }
 
+    if terrain_tris.is_some() {
+        writeln!(
+            w,
+            r##"      <node id="node-terrain" name="Terrain" type="NODE">
+        <instance_geometry url="#geom-terrain">
+          <bind_material>
+            <technique_common>
+              <instance_material symbol="mat-terrain" target="#mat-terrain"/>
+            </technique_common>
+          </bind_material>
+        </instance_geometry>
+      </node>"##
+        )
+        .map_err(|e| format!("COLLADA地形書き込みエラー: {}", e))?;
+    }
+
     writeln!(
         w,
         r##"    </visual_scene>
   </library_visual_scenes>
-  <scene><instance_visual_scene url="#Scene"/></scene>
+  <scene>
+    <instance_visual_scene url="#Scene"/>
+  </scene>
 </COLLADA>"##
     )
     .map_err(|e| format!("COLLADA書き込みエラー: {}", e))?;
@@ -764,22 +893,36 @@ fn write_collada(
     Ok(())
 }
 // =======================================================================
-// 2. CityGML 2.0 (.gml) 出力（平面直角座標系の実座標を使用）
+// 2. CityGML 2.0 (.gml) 出力（建物 + dem:ReliefFeature 地形対応）
 // =======================================================================
-fn write_citygml(solids: &[BuildingSolid], output_path: &Path, epsg_code: &str) -> Result<(), String> {
+fn write_citygml(
+    solids: &[BuildingSolid],
+    output_path: &Path,
+    epsg_code: &str,
+    terrain_tris: Option<&[[[f64; 3]; 3]]>,
+) -> Result<(), String> {
     let file = File::create(output_path)
         .map_err(|e| format!("CityGMLファイル作成エラー ({:?}): {}", output_path, e))?;
     let mut w = BufWriter::new(file);
     let epsg_num = epsg_code.trim_start_matches("EPSG:");
     let srs_name = format!("urn:ogc:def:crs:EPSG::{}", epsg_num);
 
-    writeln!(w, r#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0" xmlns:bldg="http://www.opengis.net/citygml/building/2.0" xmlns:gml="http://www.opengis.net/gml" xmlns:gen="http://www.opengis.net/citygml/generics/2.0" xmlns:xlink="http://www.w3.org/1999/xlink">"#)
-        .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+    writeln!(
+        w,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<core:CityModel xmlns:core="http://opengis.net" xmlns:bldg="http://opengis.net" xmlns:dem="http://opengis.net" xmlns:gml="http://opengis.net" xmlns:gen="http://opengis.net" xmlns:xlink="http://w3.org">"#
+    )
+    .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
     writeln!(w, "  <gml:name>3D City Model</gml:name>")
         .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
-    writeln!(w, "  <gml:boundedBy><gml:Envelope srsName=\"{}\" srsDimension=\"3\"/></gml:boundedBy>", srs_name)
-        .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+    writeln!(
+        w,
+        "  <gml:boundedBy><gml:Envelope srsName=\"{}\" srsDimension=\"3\"/></gml:boundedBy>",
+        srs_name
+    )
+    .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
 
+    // 1. 建物オブジェクト出力
     for (idx, solid) in solids.iter().enumerate() {
         let gml_id = format!("bldg_{}_{}", idx, sanitize_gml_id(&solid.id));
         writeln!(w, "  <core:cityObjectMember>")
@@ -788,21 +931,37 @@ fn write_citygml(solids: &[BuildingSolid], output_path: &Path, epsg_code: &str) 
             .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
         writeln!(w, "      <gml:name>{}</gml:name>", xml_escape(&solid.id))
             .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
-        writeln!(w, r#"      <gen:stringAttribute name="種別"><gen:value>{}</gen:value></gen:stringAttribute>"#, xml_escape(&solid.category))
-            .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+        writeln!(
+            w,
+            r#"      <gen:stringAttribute name="種別"><gen:value>{}</gen:value></gen:stringAttribute>"#,
+            xml_escape(&solid.category)
+        )
+        .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
         if let Some(lu) = &solid.land_use {
-            writeln!(w, r#"      <gen:stringAttribute name="用途地域"><gen:value>{}</gen:value></gen:stringAttribute>"#, xml_escape(lu))
-                .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
-        }
-        writeln!(w, r#"      <bldg:measuredHeight uom="m">{:.2}</bldg:measuredHeight>"#, solid.eave_height)
+            writeln!(
+                w,
+                r#"      <gen:stringAttribute name="用途地域"><gen:value>{}</gen:value></gen:stringAttribute>"#,
+                xml_escape(lu)
+            )
             .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+        }
+        writeln!(
+            w,
+            r#"      <bldg:measuredHeight uom="m">{:.2}</bldg:measuredHeight>"#,
+            solid.eave_height
+        )
+        .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
         writeln!(w, "      <bldg:lod2Solid><gml:Solid><gml:exterior><gml:CompositeSurface>")
             .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
 
         for (f_idx, face) in solid.faces.iter().enumerate() {
             let poly_id = format!("{}poly{}", gml_id, f_idx);
-            writeln!(w, "        <gml:surfaceMember><gml:Polygon gml:id=\"{}\"><gml:exterior><gml:LinearRing>", poly_id)
-                .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+            writeln!(
+                w,
+                "        <gml:surfaceMember><gml:Polygon gml:id=\"{}\"><gml:exterior><gml:LinearRing>",
+                poly_id
+            )
+            .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
             write!(w, "          <gml:posList srsDimension=\"3\">")
                 .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
             for v in &face.vertices {
@@ -815,12 +974,18 @@ fn write_citygml(solids: &[BuildingSolid], output_path: &Path, epsg_code: &str) 
             }
             writeln!(w, "</gml:posList>")
                 .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
-            writeln!(w, "        </gml:LinearRing></gml:exterior></gml:Polygon></gml:surfaceMember>")
-                .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+            writeln!(
+                w,
+                "        </gml:LinearRing></gml:exterior></gml:Polygon></gml:surfaceMember>"
+            )
+            .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
         }
 
-        writeln!(w, "      </gml:CompositeSurface></gml:exterior></gml:Solid></bldg:lod2Solid>")
-            .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+        writeln!(
+            w,
+            "      </gml:CompositeSurface></gml:exterior></gml:Solid></bldg:lod2Solid>"
+        )
+        .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
         for (f_idx, face) in solid.faces.iter().enumerate() {
             let poly_id = format!("{}poly{}", gml_id, f_idx);
             let surf_id = format!("{}surf{}", gml_id, f_idx);
@@ -829,14 +994,58 @@ fn write_citygml(solids: &[BuildingSolid], output_path: &Path, epsg_code: &str) 
                 SurfaceKind::Wall => "bldg:WallSurface",
                 SurfaceKind::Ground => "bldg:GroundSurface",
             };
-            writeln!(w, "      <bldg:boundedBy><{} gml:id=\"{}\"><bldg:lod2MultiSurface><gml:MultiSurface><gml:surfaceMember xlink:href=\"#{}\"/></gml:MultiSurface></bldg:lod2MultiSurface></{}></bldg:boundedBy>", tag, surf_id, poly_id, tag)
-                .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
+            writeln!(
+                w,
+                "      <bldg:boundedBy><{} gml:id=\"{}\"><bldg:lod2MultiSurface><gml:MultiSurface><gml:surfaceMember xlink:href=\"#{}\"/></gml:MultiSurface></bldg:lod2MultiSurface></{}></bldg:boundedBy>",
+                tag, surf_id, poly_id, tag
+            )
+            .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
         }
         writeln!(w, "    </bldg:Building>")
             .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
         writeln!(w, "  </core:cityObjectMember>")
             .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
     }
+
+    // 2. 地形メッシュ（dem:ReliefFeature / TINRelief）出力
+    if let Some(tris) = terrain_tris {
+        writeln!(w, "  <core:cityObjectMember>")
+            .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+        writeln!(w, r#"    <dem:ReliefFeature gml:id="terrain_relief">"#)
+            .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+        writeln!(w, "      <gml:name>Terrain</gml:name>")
+            .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+        writeln!(w, "      <dem:lod>1</dem:lod>")
+            .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+        writeln!(
+            w,
+            r#"      <dem:reliefComponent><dem:TINRelief gml:id="terrain_tin"><dem:lod>1</dem:lod><dem:tin><gml:TriangulatedSurface><gml:trianglePatches>"#
+        )
+        .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+
+        for tri in tris {
+            writeln!(
+                w,
+                "        <gml:Triangle><gml:exterior><gml:LinearRing><gml:posList srsDimension=\"3\">{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}</gml:posList></gml:LinearRing></gml:exterior></gml:Triangle>",
+                tri[0][0], tri[0][1], tri[0][2],
+                tri[1][0], tri[1][1], tri[1][2],
+                tri[2][0], tri[2][1], tri[2][2],
+                tri[0][0], tri[0][1], tri[0][2]
+            )
+            .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+        }
+
+        writeln!(
+            w,
+            "      </gml:trianglePatches></gml:TriangulatedSurface></dem:tin></dem:TINRelief></dem:reliefComponent>"
+        )
+        .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+        writeln!(w, "    </dem:ReliefFeature>")
+            .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+        writeln!(w, "  </core:cityObjectMember>")
+            .map_err(|e| format!("CityGML地形書き込みエラー: {}", e))?;
+    }
+
     writeln!(w, "</core:CityModel>")
         .map_err(|e| format!("CityGML書き込みエラー: {}", e))?;
     w.flush().map_err(|e| format!("フラッシュエラー: {}", e))?;
@@ -844,15 +1053,17 @@ fn write_citygml(solids: &[BuildingSolid], output_path: &Path, epsg_code: &str) 
 }
 
 // =======================================================================
-// 3. IFC (IFC2X3 STEP) 出力（用途地域ごとの IfcSurfaceStyle カラー対応）
+// 3. IFC (IFC2X3 STEP) 出力（用途地域カラー & IfcPropertySet & 地形サーフェス対応）
 // =======================================================================
 fn write_ifc(
     solids: &[BuildingSolid],
     output_path: &Path,
     enable_land_use_color: bool,
     rules_map: &HashMap<String, &LandUseRule>,
+    terrain_tris: Option<&[[[f64; 3]; 3]]>,
+    terrain_color: &str,
 ) -> Result<(), String> {
-    let (min_x, min_y) = compute_min_xy(solids);
+    let (min_x, min_y) =  compute_min_xy_with_terrain(solids, terrain_tris);
     let file = File::create(output_path)
         .map_err(|e| format!("IFCファイル作成エラー ({:?}): {}", output_path, e))?;
     let mut w = BufWriter::new(file);
@@ -1041,7 +1252,112 @@ DATA;\n\
         proxy_ids.push(proxy_id);
     }
 
-    let proxies_str = proxy_ids
+    // 4. 地形サーフェス（IFCSHELLBASEDSURFACEMODEL）を出力し、#18 (IfcSite) に配置
+    if let Some(tris) = terrain_tris {
+    let terrain_rgb = parse_hex_color(terrain_color);
+    let style_terrain =
+    write_ifc_surface_style(&mut w, &mut eid, "TerrainMaterial", terrain_rgb)?;
+    let mut face_ids = Vec::with_capacity(tris.len());
+    for tri in tris {
+    let mut pt_ids = [0usize; 3];
+    for (k, v) in tri.iter().enumerate() {
+    let pt_id = eid;
+    eid += 1;
+    writeln!(
+    w,
+    "#{}=IFCCARTESIANPOINT(({:.4},{:.4},{:.4}));",
+    pt_id,
+    v[0] - min_x,
+    v[1] - min_y,
+    v[2]
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    pt_ids[k] = pt_id;
+    }
+    let poly_id = eid;
+    eid += 1;
+    writeln!(
+    w,
+    "#{}=IFCPOLYLOOP((#{},#{},#{}));",
+    poly_id, pt_ids[0], pt_ids[1], pt_ids[2]
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    let bound_id = eid;
+    eid += 1;
+    writeln!(w, "#{}=IFCFACEOUTERBOUND(#{},.T.);", bound_id, poly_id)
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    let face_id = eid;
+    eid += 1;
+    writeln!(w, "#{}=IFCFACE((#{}));", face_id, bound_id)
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    face_ids.push(face_id);
+    }
+    let open_shell_id = eid;
+    eid += 1;
+    let faces_str = face_ids
+    .iter()
+    .map(|id| format!("#{}", id))
+    .collect::<Vec<_>>()
+    .join(",");
+    writeln!(w, "#{}=IFCOPENSHELL(({}));", open_shell_id, faces_str)
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    let sbsm_id = eid;
+    eid += 1;
+    writeln!(
+    w,
+    "#{}=IFCSHELLBASEDSURFACEMODEL((#{}));",
+    sbsm_id, open_shell_id
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    let styled_terrain_id = eid;
+    eid += 1;
+    writeln!(
+    w,
+    "#{}=IFCSTYLEDITEM(#{},(#{}),$);",
+    styled_terrain_id, sbsm_id, style_terrain
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    let shape_rep_id = eid;
+    eid += 1;
+    writeln!(
+    w,
+    "#{}=IFCSHAPEREPRESENTATION(#11,'Body','SurfaceModel',(#{}));",
+    shape_rep_id, sbsm_id
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    let prod_shape_id = eid;
+    eid += 1;
+    writeln!(
+    w,
+    "#{}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{}));",
+    prod_shape_id, shape_rep_id
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    let terrain_proxy_id = eid;
+    eid += 1;
+    let terrain_guid = generate_ifc_guid(terrain_proxy_id);
+    writeln!(
+    w,
+    "#{}=IFCBUILDINGELEMENTPROXY('{}',#5,'Terrain','{}',$,#17,#{},$,.ELEMENT.);",
+    terrain_proxy_id,
+    terrain_guid,
+    encode_ifc_string("地形メッシュ"),
+    prod_shape_id
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    // 地形要素は敷地 (#18 IfcSite) に所属させる
+    let rel_site_id = eid;
+    eid += 1;
+    let rel_site_guid = generate_ifc_guid(rel_site_id);
+    writeln!(
+    w,
+    "#{}=IFCRELCONTAINEDINSPATIALSTRUCTURE('{}',#5,$,$,(#{}),#18);",
+    rel_site_id, rel_site_guid, terrain_proxy_id
+    )
+    .map_err(|e| format!("IFC地形書き込みエラー: {}", e))?;
+    }
+
+let proxies_str = proxy_ids
         .iter()
         .map(|id| format!("#{}", id))
         .collect::<Vec<_>>()
@@ -1381,12 +1697,28 @@ fn midpoint(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
 }
 
-fn compute_min_xy(solids: &[BuildingSolid]) -> (f64, f64) {
+/// 建物群と地形三角形の全体から最小X・最小Y（ローカル原点オフセット）を算出
+fn compute_min_xy_with_terrain(
+    solids: &[BuildingSolid],
+    terrain_tris: Option<&[[[f64; 3]; 3]]>,
+) -> (f64, f64) {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     for s in solids {
         for f in &s.faces {
             for v in &f.vertices {
+                if v[0] < min_x {
+                    min_x = v[0];
+                }
+                if v[1] < min_y {
+                    min_y = v[1];
+                }
+            }
+        }
+    }
+    if let Some(tris) = terrain_tris {
+        for tri in tris {
+            for v in tri {
                 if v[0] < min_x {
                     min_x = v[0];
                 }

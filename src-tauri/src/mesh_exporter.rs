@@ -1,133 +1,355 @@
 use geojson::{Feature, GeoJson, JsonObject, JsonValue, Value};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// 押し出し処理用の三角形データ
-struct ExtrudedTriangle {
-    p0: [f64; 2],
-    p1: [f64; 2],
-    p2: [f64; 2],
-    base_elevation: f64, // 地盤標高 (Z底面)
-    building_height: f64, // 建物高さ (階数 * 3.3、未指定時は 3 * 3.3)
+/// 押し出し済みの3D三角形面
+struct Triangle3D {
+    vertices: [[f64; 3]; 3],
     category: String,
 }
 
-/// all_triangles.geojson を読み込み、指定された形式（"obj" または "dxf"）で3Dモデルを書き出す
+/// all_triangles.geojson と地形メッシュ（任意）から OBJ または DXF を書き出す
 pub fn export_triangles_to_3d(
     tri_geojson_path: &Path,
+    app_data_dir: &Path,
     save_path: &str,
     format: &str,
+    include_terrain: bool,
 ) -> Result<String, String> {
-    let content = std::fs::read_to_string(tri_geojson_path)
-        .map_err(|e| format!("三角メッシュファイルの読み込みに失敗: {}", e))?;
-
-    let geojson_data: GeoJson = content
+    let content = fs::read_to_string(tri_geojson_path)
+        .map_err(|e| format!("三角メッシュファイルの読み込みエラー: {}", e))?;
+    let geojson: GeoJson = content
         .parse()
         .map_err(|e| format!("GeoJSONパースエラー: {}", e))?;
 
-    let triangles = extract_extruded_triangles(&geojson_data)?;
-    if triangles.is_empty() {
-        return Err("出力対象の三角形データが空です。".to_string());
-    }
+    // 自動接地用に地形グリッドを読み込む（未生成なら None）
+    let terrain_grid = crate::terrain_builder::load_terrain_grid(app_data_dir)?;
 
-    match format {
-        "obj" => write_obj(&triangles, Path::new(save_path))?,
-        "dxf" => write_dxf(&triangles, Path::new(save_path))?,
-        _ => return Err(format!("未対応のメッシュ出力形式です: {}", format)),
-    }
+    let mut building_tris: Vec<Triangle3D> = Vec::new();
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
 
-    Ok(format!(
-        "{} 形式で3Dモデルを出力しました（{} 要素）",
-        format.to_uppercase(),
-        triangles.len()
-    ))
-}
-
-/// GeoJSONから三角形座標と「標高」「屋上高さ」「階層」「建物種別」を抽出する
-fn extract_extruded_triangles(geojson: &GeoJson) -> Result<Vec<ExtrudedTriangle>, String> {
-    let mut result = Vec::new();
-
-    if let GeoJson::FeatureCollection(collection) = geojson {
-        for feature in &collection.features {
-            if let Some(tri) = parse_triangle_feature(feature) {
-                result.push(tri);
+    // 1. 建物の三角メッシュを読み込み、3Dソリッド（上面・底面・側面）を構築
+    if let GeoJson::FeatureCollection(fc) = geojson {
+        for feature in &fc.features {
+            if let Some(extruded) = extrude_triangle_feature(feature, terrain_grid.as_ref()) {
+                for tri in &extruded {
+                    for v in &tri.vertices {
+                        if v[0] < min_x {
+                            min_x = v[0];
+                        }
+                        if v[1] < min_y {
+                            min_y = v[1];
+                        }
+                    }
+                }
+                building_tris.extend(extruded);
             }
         }
     }
 
-    Ok(result)
+    if building_tris.is_empty() {
+        return Err("出力対象の建物三角形データが見つかりませんでした。".to_string());
+    }
+
+    // 2. 地形メッシュ（terrain_grid.json）の読み込み（有効時のみ）
+    let terrain_tris = if include_terrain {
+        crate::terrain_builder::load_terrain_triangles(app_data_dir)?
+    } else {
+        None
+    };
+
+    // 地形を含めた全体のローカル原点オフセット（min_x, min_y）を更新
+    if let Some(t_tris) = &terrain_tris {
+        for tri in t_tris {
+            for v in tri {
+                if v[0] < min_x {
+                    min_x = v[0];
+                }
+                if v[1] < min_y {
+                    min_y = v[1];
+                }
+            }
+        }
+    }
+
+    if !min_x.is_finite() {
+        min_x = 0.0;
+    }
+    if !min_y.is_finite() {
+        min_y = 0.0;
+    }
+
+    let out_path = Path::new(save_path);
+    match format {
+        "obj" => write_obj(&building_tris, terrain_tris.as_deref(), min_x, min_y, out_path)?,
+        "dxf" => write_dxf(&building_tris, terrain_tris.as_deref(), min_x, min_y, out_path)?,
+        _ => return Err(format!("未対応のファイル形式です: {}", format)),
+    }
+
+    let terrain_msg = match &terrain_tris {
+        Some(tris) => format!(" / 地形: {} 三角形", tris.len()),
+        None => String::new(),
+    };
+
+    Ok(format!(
+        "{} 形式で3Dモデルを出力しました（建物: {} 面{}）",
+        format.to_uppercase(),
+        building_tris.len(),
+        terrain_msg
+    ))
 }
 
-fn parse_triangle_feature(feature: &Feature) -> Option<ExtrudedTriangle> {
+/// 2D三角形フィーチャを標高〜（標高+建物高さ）で押し出して閉じた3D三角形群にする
+fn extrude_triangle_feature(
+    feature: &Feature,
+    terrain_grid: Option<&crate::terrain_builder::TerrainGridData>,
+) -> Option<Vec<Triangle3D>> {
     let geom = feature.geometry.as_ref()?;
     let rings = match &geom.value {
         Value::Polygon(r) => r,
         _ => return None,
     };
-
-    let exterior = rings.first()?;
-    if exterior.len() < 3 {
+    let ext = rings.first()?;
+    if ext.len() < 3 {
         return None;
     }
 
-    let p0 = [exterior[0][0], exterior[0][1]];
-    let p1 = [exterior[1][0], exterior[1][1]];
-    let p2 = [exterior[2][0], exterior[2][1]];
+    let mut pts = [
+        [ext[0][0], ext[0][1]],
+        [ext[1][0], ext[1][1]],
+        [ext[2][0], ext[2][1]],
+    ];
+    // 反時計回り（CCW）に揃える
+    let cross = (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1])
+        - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]);
+    if cross.abs() < 1e-12 {
+        return None;
+    }
+    if cross < 0.0 {
+        pts.swap(1, 2);
+    }
 
-    // 1. 地盤高さ（標高）を取得（未設定・無効値の場合は 0.0m）
-    let base_elevation =
-        extract_number_by_keys(&feature.properties, &["標高", "elevation"]).unwrap_or(0.0);
+    // 標高属性があれば優先し、無ければ地形グリッドから自動接地
+    let z0 = extract_number(&feature.properties, &["標高", "elevation"])
+        .or_else(|| terrain_grid.and_then(|g| g.sample_footprint_ground_z(&pts)))
+        .unwrap_or(0.0);
 
-    // 2. 建物種別を取得（グループ名・レイヤ名・デフォルト階数判定用）
-    let category = extract_category(&feature.properties);
+    let category = extract_string(&feature.properties, &["種別", "building_category"])
+        .unwrap_or_else(|| "普通建物".to_string());
+    let height = determine_height(&feature.properties, &category);
+    let z1 = z0 + height;
 
-    // 3. 立ち上げ高さを優先順位に従って決定
-    //    ①「屋上高さ」があればその値
-    //    ②「階層」があれば 階層 * 3.3
-    //    ③ いずれも無ければ種別ごとのデフォルト階数 * 3.3（普通:2階, 堅ろう:3階, 無壁舎:1階）
-    let building_height = determine_building_height(&feature.properties, &category);
-    
-    Some(ExtrudedTriangle {
-        p0,
-        p1,
-        p2,
-        base_elevation,
-        building_height,
-        category,
-    })
+    let b0 = [pts[0][0], pts[0][1], z0];
+    let b1 = [pts[1][0], pts[1][1], z0];
+    let b2 = [pts[2][0], pts[2][1], z0];
+
+    let t0 = [pts[0][0], pts[0][1], z1];
+    let t1 = [pts[1][0], pts[1][1], z1];
+    let t2 = [pts[2][0], pts[2][1], z1];
+
+    let mut tris = Vec::with_capacity(8);
+
+    // 上面 (+Z)
+    tris.push(Triangle3D {
+        vertices: [t0, t1, t2],
+        category: category.clone(),
+    });
+    // 底面 (-Z)
+    tris.push(Triangle3D {
+        vertices: [b0, b2, b1],
+        category: category.clone(),
+    });
+
+    // 側面3辺（各辺2三角形）
+    for (ba, bb, ta, tb) in [(b0, b1, t0, t1), (b1, b2, t1, t2), (b2, b0, t2, t0)] {
+        tris.push(Triangle3D {
+            vertices: [ba, bb, tb],
+            category: category.clone(),
+        });
+        tris.push(Triangle3D {
+            vertices: [ba, tb, ta],
+            category: category.clone(),
+        });
+    }
+
+    Some(tris)
 }
 
-/// 優先順位に基づき立ち上げ高さを計算する
-fn determine_building_height(props: &Option<JsonObject>, category: &str) -> f64 {
-    // ①「屋上高さ」が有効な正の数値であれば採用
-    if let Some(roof_h) =
-        extract_number_by_keys(props, &["屋上高さ", "roof_height"]).filter(|&h| h > 0.0)
-        {
-            return roof_h;
-        }
 
-    // ②「階層」（または「階数」）が有効な正の数値であれば 階層 * 3.3
+// =======================================================================
+// 1. Wavefront OBJ (.obj) 出力（建物グループ + Terrain グループ）
+// =======================================================================
+fn write_obj(
+    building_tris: &[Triangle3D],
+    terrain_tris: Option<&[[[f64; 3]; 3]]>,
+    min_x: f64,
+    min_y: f64,
+    output_path: &Path,
+) -> Result<(), String> {
+    let file = File::create(output_path)
+        .map_err(|e| format!("OBJファイル作成エラー ({:?}): {}", output_path, e))?;
+    let mut w = BufWriter::new(file);
+
+    writeln!(w, "# 3D City Model Tool - Wavefront OBJ")
+        .map_err(|e| format!("OBJ書き込みエラー: {}", e))?;
+    writeln!(
+        w,
+        "# Local Origin Offset: X={:.4}, Y={:.4}, Z=0.0000",
+        min_x, min_y
+    )
+    .map_err(|e| format!("OBJ書き込みエラー: {}", e))?;
+
+    let mut v_idx: usize = 1;
+
+    // 1. 建物メッシュ出力
+    writeln!(w, "\ng Buildings\no Buildings")
+        .map_err(|e| format!("OBJ書き込みエラー: {}", e))?;
+
+    for tri in building_tris {
+        for v in &tri.vertices {
+            writeln!(
+                w,
+                "v {:.4} {:.4} {:.4}",
+                v[0] - min_x,
+                v[1] - min_y,
+                v[2]
+            )
+            .map_err(|e| format!("OBJ書き込みエラー: {}", e))?;
+        }
+        writeln!(w, "f {} {} {}", v_idx, v_idx + 1, v_idx + 2)
+            .map_err(|e| format!("OBJ書き込みエラー: {}", e))?;
+        v_idx += 3;
+    }
+
+    // 2. 地形メッシュ出力（別グループ g Terrain / o Terrain として分離）
+    if let Some(t_tris) = terrain_tris {
+        writeln!(w, "\ng Terrain\no Terrain")
+            .map_err(|e| format!("OBJ地形書き込みエラー: {}", e))?;
+
+        for tri in t_tris {
+            for v in tri {
+                writeln!(
+                    w,
+                    "v {:.4} {:.4} {:.4}",
+                    v[0] - min_x,
+                    v[1] - min_y,
+                    v[2]
+                )
+                .map_err(|e| format!("OBJ地形書き込みエラー: {}", e))?;
+            }
+            writeln!(w, "f {} {} {}", v_idx, v_idx + 1, v_idx + 2)
+                .map_err(|e| format!("OBJ地形書き込みエラー: {}", e))?;
+            v_idx += 3;
+        }
+    }
+
+    w.flush().map_err(|e| format!("フラッシュエラー: {}", e))?;
+    Ok(())
+}
+
+// =======================================================================
+// 2. AutoCAD DXF (.dxf) 出力（建物レイヤ + TERRAIN レイヤ）
+// =======================================================================
+fn write_dxf(
+    building_tris: &[Triangle3D],
+    terrain_tris: Option<&[[[f64; 3]; 3]]>,
+    min_x: f64,
+    min_y: f64,
+    output_path: &Path,
+) -> Result<(), String> {
+    let file = File::create(output_path)
+        .map_err(|e| format!("DXFファイル作成エラー ({:?}): {}", output_path, e))?;
+    let mut w = BufWriter::new(file);
+
+    writeln!(
+        w,
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES"
+    )
+    .map_err(|e| format!("DXF書き込みエラー: {}", e))?;
+
+    // 1. 建物 3DFACE 出力（種別ごとにレイヤ分け）
+    for tri in building_tris {
+        let (layer, color_idx) = if tri.category.contains("堅ろう") || tri.category.contains("堅牢")
+        {
+            ("KENROU_BUILDING", 5) // 青系
+        } else if tri.category.contains("無壁舎") {
+            ("MUHEKISHA_BUILDING", 4) // シアン系
+        } else {
+            ("FUTSU_BUILDING", 7) // 白/黒
+        };
+
+        write_dxf_3dface(&mut w, layer, color_idx, &tri.vertices, min_x, min_y)?;
+    }
+
+    // 2. 地形 3DFACE 出力（TERRAIN レイヤ / 緑系 ACI=3）
+    if let Some(t_tris) = terrain_tris {
+        for tri in t_tris {
+            write_dxf_3dface(&mut w, "TERRAIN", 3, tri, min_x, min_y)?;
+        }
+    }
+
+    writeln!(w, "0\nENDSEC\n0\nEOF")
+        .map_err(|e| format!("DXF書き込みエラー: {}", e))?;
+
+    w.flush().map_err(|e| format!("フラッシュエラー: {}", e))?;
+    Ok(())
+}
+
+fn write_dxf_3dface<W: Write>(
+    w: &mut W,
+    layer: &str,
+    color_idx: i32,
+    verts: &[[f64; 3]; 3],
+    min_x: f64,
+    min_y: f64,
+) -> Result<(), String> {
+    let p0 = [verts[0][0] - min_x, verts[0][1] - min_y, verts[0][2]];
+    let p1 = [verts[1][0] - min_x, verts[1][1] - min_y, verts[1][2]];
+    let p2 = [verts[2][0] - min_x, verts[2][1] - min_y, verts[2][2]];
+
+    // DXFの3DFACEは4頂点指定のため、三角形の場合は4点目に3点目と同じ座標を指定
+    writeln!(
+        w,
+        "0\n3DFACE\n8\n{}\n62\n{}\n\
+10\n{:.4}\n20\n{:.4}\n30\n{:.4}\n\
+11\n{:.4}\n21\n{:.4}\n31\n{:.4}\n\
+12\n{:.4}\n22\n{:.4}\n32\n{:.4}\n\
+13\n{:.4}\n23\n{:.4}\n33\n{:.4}",
+        layer,
+        color_idx,
+        p0[0], p0[1], p0[2],
+        p1[0], p1[1], p1[2],
+        p2[0], p2[1], p2[2],
+        p2[0], p2[1], p2[2]
+    )
+    .map_err(|e| format!("DXF 3DFACE書き込みエラー: {}", e))
+}
+
+// =======================================================================
+// 共通ヘルパー関数
+// =======================================================================
+fn determine_height(props: &Option<JsonObject>, category: &str) -> f64 {
+    if let Some(roof_h) = extract_number(props, &["屋上高さ", "roof_height"]).filter(|&h| h > 0.0)
+    {
+        return roof_h;
+    }
     if let Some(floors) =
-        extract_number_by_keys(props, &["階層", "階数", "floors", "story"]).filter(|f| *f > 0.0)
-        {
-            return floors * 3.3
-        }
-
-    // ③ いずれも無い場合のデフォルト階数（普通建物:2階, 堅ろう建物:3階, 無壁舎:1階）
+        extract_number(props, &["階層", "階数", "floors", "story"]).filter(|&f| f > 0.0)
+    {
+        return floors * 3.3;
+    }
     let default_floors = if category.contains("堅ろう") || category.contains("堅牢") {
         3.0
-    } else if category.contains("無壁舎") {
-        1.0
-    } else {
-        // 「普通建物」など
-        2.0
-    };
-    default_floors * 3.3
+        } else if category.contains("無壁舎") {
+1.0
+} else {
+2.0
+};
+default_floors * 3.3
 }
-
-/// 指定したキー候補の中から最初に見つかった数値を取得するヘルパー
-fn extract_number_by_keys(props: &Option<JsonObject>, keys: &[&str]) -> Option<f64> {
+fn extract_number(props: &Option<JsonObject>, keys: &[&str]) -> Option<f64> {
     let map = props.as_ref()?;
     for key in keys {
         if let Some(val) = map.get(*key) {
@@ -140,9 +362,9 @@ fn extract_number_by_keys(props: &Option<JsonObject>, keys: &[&str]) -> Option<f
                     }
                 }
                 JsonValue::String(s) => {
-                    if let Ok(parsed) = s.trim().parse::<f64>() {
-                        if parsed.is_finite() {
-                            return  Some(parsed);
+                    if let Ok(num) = s.trim().parse::<f64>() {
+                        if num.is_finite() {
+                            return Some(num);
                         }
                     }
                 }
@@ -153,195 +375,14 @@ fn extract_number_by_keys(props: &Option<JsonObject>, keys: &[&str]) -> Option<f
     None
 }
 
-
-fn extract_category(props: &Option<JsonObject>) -> String {
-    if let Some(map) = props {
-        // 元の「種別」（"普通建物", "堅ろう建物", "普通無壁舎" 等）を優先して取得
-        if let Some(JsonValue::String(s)) = map.get("種別") {
+fn extract_string(props: &Option<JsonObject>, keys: &[&str]) -> Option<String> {
+    let map = props.as_ref()?;
+    for key in keys {
+        if let Some(JsonValue::String(s)) = map.get(*key) {
             if !s.trim().is_empty() {
-                return s.clone();
-            }
-        }
-        if let Some(JsonValue::String(s)) = map.get("building_category") {
-            return s.clone();
-        }
-    }
-    "普通建物".to_string()
-}
-
-/// 三角形の頂点順序が反時計回り（CCW）になるよう正規化する（法線方向を揃えるため）
-fn ensure_ccw(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> ([f64; 2], [f64; 2], [f64; 2]) {
-    let cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-    if cross < 0.0 {
-        (p0, p2, p1)
-    } else {
-        (p0, p1, p2)
-    }
-}
-
-/// Wavefront OBJ (.obj) 形式で書き出し
-/// ※ 平面直角座標系 (X:東, Y:北, Z:高さ) の右手系で出力します
-/// /// Z底面 = 標高、Z上面 = 標高 + 立ち上げ高さ
-fn write_obj(triangles: &[ExtrudedTriangle], output_path: &Path) -> Result<(), String> {
-    let file = File::create(output_path)
-        .map_err(|e| format!("OBJファイル作成エラー ({:?}): {}", output_path, e))?;
-    let mut writer = BufWriter::new(file);
-
-    // モデル全体の最小X・最小Yを算出してローカル原点オフセットにする（Zは標高をそのまま維持）
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    for tri in triangles {
-        for p in [tri.p0, tri.p1, tri.p2] {
-            if p[0] < min_x {
-                min_x = p[0];
-            }
-            if p[1] < min_y {
-                min_y = p[1];
+                return Some(s.clone());
             }
         }
     }
-    if !min_x.is_finite() {
-        min_x = 0.0;
-    }
-    if !min_y.is_finite() {
-        min_y = 0.0;
-    }
-
-    writeln!(writer, "# Generated by 3D City Model Tool (OBJ)")
-        .map_err(|e| format!("書き込みエラー: {}", e))?;
-    writeln!(
-        writer,
-        "# Local Origin Offset (EPSG plane redtangular): X={:.4}, Y={:.4},Z=0.0000",
-        min_x, min_y
-    )
-    .map_err(|e| format!("書き込みエラー: {}", e))?;
-
-    let mut vertex_index: usize = 1; // OBJの頂点インデックスは1始まり
-    let mut current_group = String::new();
-
-    for tri in triangles {
-        if current_group != tri.category {
-            current_group = tri.category.clone();
-            writeln!(writer, "g {}", current_group)
-                .map_err(|e| format!("書き込みエラー: {}", e))?;
-        }
-
-        let (a, b, c) = ensure_ccw(tri.p0, tri.p1, tri.p2);
-        let z_bottom = tri.base_elevation;
-        let z_top = tri.base_elevation + tri.building_height;
-
-        // 6頂点を出力（1〜3: 底面、4〜6: 上面）
-        let verts = [
-            [a[0] - min_x, a[1] - min_y, z_bottom], // v1
-            [b[0] - min_x, b[1] - min_y, z_bottom], // v2
-            [c[0] - min_x, c[1] - min_y, z_bottom], // v3
-            [a[0] - min_x, a[1] - min_y, z_top],    // v4
-            [b[0] - min_x, b[1] - min_y, z_top],    // v5
-            [c[0] - min_x, c[1] - min_y, z_top],    // v6
-        ];
-
-        for v in &verts {
-            writeln!(writer, "v {:.4} {:.4} {:.4}", v[0], v[1], v[2])
-                .map_err(|e| format!("書き込みエラー: {}", e))?;
-        }
-
-        let v1 = vertex_index;
-        let v2 = vertex_index + 1;
-        let v3 = vertex_index + 2;
-        let v4 = vertex_index + 3;
-        let v5 = vertex_index + 4;
-        let v6 = vertex_index + 5;
-
-        // 上面（CCW -> +Z方向法線）
-        writeln!(writer, "f {} {} {}", v4, v5, v6).map_err(|e| format!("書き込みエラー: {}", e))?;
-        // 底面（CW -> -Z方向法線）
-        writeln!(writer, "f {} {} {}", v1, v3, v2).map_err(|e| format!("書き込みエラー: {}", e))?;
-
-        // 側面1 (a - b)
-        writeln!(writer, "f {} {} {}", v1, v2, v5).map_err(|e| format!("書き込みエラー: {}", e))?;
-        writeln!(writer, "f {} {} {}", v1, v5, v4).map_err(|e| format!("書き込みエラー: {}", e))?;
-
-        // 側面2 (b - c)
-        writeln!(writer, "f {} {} {}", v2, v3, v6).map_err(|e| format!("書き込みエラー: {}", e))?;
-        writeln!(writer, "f {} {} {}", v2, v6, v5).map_err(|e| format!("書き込みエラー: {}", e))?;
-
-        // 側面3 (c - a)
-        writeln!(writer, "f {} {} {}", v3, v1, v4).map_err(|e| format!("書き込みエラー: {}", e))?;
-        writeln!(writer, "f {} {} {}", v3, v4, v6).map_err(|e| format!("書き込みエラー: {}", e))?;
-
-        vertex_index += 6;
-    }
-
-    writer.flush().map_err(|e| format!("フラッシュエラー: {}", e))?;
-    Ok(())
-}
-
-/// AutoCAD DXF (.dxf) 形式で書き出し（3DFACE エンティティを使用）
-/// ※ QGIS や CADソフトで 3Dポリゴンとして直接読み込めます
-/// /// Z底面 = 標高、Z上面 = 標高 + 立ち上げ高さ
-fn write_dxf(triangles: &[ExtrudedTriangle], output_path: &Path) -> Result<(), String> {
-    let file = File::create(output_path)
-        .map_err(|e| format!("DXFファイル作成エラー ({:?}): {}", output_path, e))?;
-    let mut writer = BufWriter::new(file);
-
-    // DXF ヘッダ・ENTITIESセクション開始
-    writeln!(writer, "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC")
-        .map_err(|e| format!("書き込みエラー: {}", e))?;
-    writeln!(writer, "0\nSECTION\n2\nENTITIES")
-        .map_err(|e| format!("書き込みエラー: {}", e))?;
-
-    for tri in triangles {
-        let (a, b, c) = ensure_ccw(tri.p0, tri.p1, tri.p2);
-        let z0 = tri.base_elevation;
-        let z1 = tri.base_elevation + tri.building_height;
-        let layer = &tri.category;
-
-        let p1_bot = [a[0], a[1], z0];
-        let p2_bot = [b[0], b[1], z0];
-        let p3_bot = [c[0], c[1], z0];
-
-        let p1_top = [a[0], a[1], z1];
-        let p2_top = [b[0], b[1], z1];
-        let p3_top = [c[0], c[1], z1];
-
-        // 1. 上面（3DFACE）
-        write_dxf_3dface(&mut writer, layer, p1_top, p2_top, p3_top, p3_top)?;
-        // 2. 底面（3DFACE）
-        write_dxf_3dface(&mut writer, layer, p1_bot, p3_bot, p2_bot, p2_bot)?;
-        // 3. 側面3枚（四角形 3DFACE として出力）
-        write_dxf_3dface(&mut writer, layer, p1_bot, p2_bot, p2_top, p1_top)?;
-        write_dxf_3dface(&mut writer, layer, p2_bot, p3_bot, p3_top, p2_top)?;
-        write_dxf_3dface(&mut writer, layer, p3_bot, p1_bot, p1_top, p3_top)?;
-    }
-
-    // DXF 終了
-    writeln!(writer, "0\nENDSEC\n0\nEOF").map_err(|e| format!("書き込みエラー: {}", e))?;
-    writer.flush().map_err(|e| format!("フラッシュエラー: {}", e))?;
-    Ok(())
-}
-
-/// DXF の 3DFACE エンティティ1枚分を書き出すヘルパー
-/// （三角形の場合は p3 と p4 に同じ座標を指定するのが DXF の標準仕様）
-fn write_dxf_3dface<W: Write>(
-    writer: &mut W,
-    layer: &str,
-    p1: [f64; 3],
-    p2: [f64; 3],
-    p3: [f64; 3],
-    p4: [f64; 3],
-) -> Result<(), String> {
-    writeln!(
-        writer,
-        "0\n3DFACE\n8\n{}\n\
-         10\n{:.4}\n20\n{:.4}\n30\n{:.4}\n\
-         11\n{:.4}\n21\n{:.4}\n31\n{:.4}\n\
-         12\n{:.4}\n22\n{:.4}\n32\n{:.4}\n\
-         13\n{:.4}\n23\n{:.4}\n33\n{:.4}",
-        layer,
-        p1[0], p1[1], p1[2],
-        p2[0], p2[1], p2[2],
-        p3[0], p3[1], p3[2],
-        p4[0], p4[1], p4[2]
-    )
-    .map_err(|e| format!("3DFACE書き込みエラー: {}", e))
+    None
 }
