@@ -15,54 +15,6 @@ import { invoke } from "@tauri-apps/api/core";
 import "./App.css";
 import { TerrainPreview3D, TerrainGridData } from "./TerrainPreview3D";
 
-// type TerrainGridData = {
-//   [key: string]: unknown;
-// };
-
-// function TerrainPreview3D({
-//   terrain,
-//   buildingsGeoJsonStr,
-//   terrainColor,
-//   showBuildings,
-//   showWireframe,
-//   zExaggeration,
-// }: {
-//   terrain: TerrainGridData;
-//   buildingsGeoJsonStr: string | null;
-//   terrainColor: string;
-//   showBuildings: boolean;
-//   showWireframe: boolean;
-//   zExaggeration: number;
-// }) {
-//   const terrainDescription = terrain && typeof terrain === "object"
-//     ? `${Object.keys(terrain).length} terrain data fields`
-//     : "Terrain data loaded";
-
-//   return (
-//     <div
-//       role="img"
-//       aria-label="Terrain preview data"
-//       style={{
-//         minHeight: "180px",
-//         display: "grid",
-//         placeItems: "center",
-//         padding: "16px",
-//         color: "#555",
-//         background: "#f4f7f2",
-//         border: `1px solid ${terrainColor}`,
-//         borderRadius: "4px",
-//         fontSize: "12px",
-//         textAlign: "center",
-//       }}
-//       data-buildings-visible={showBuildings && Boolean(buildingsGeoJsonStr)}
-//       data-wireframe={showWireframe}
-//       data-z-exaggeration={zExaggeration}
-//     >
-//       3Dプレビューを利用できません（{terrainDescription}）
-//     </div>
-//   );
-// }
-
 // 変換元（日本国内の全19系: JGD2011 平面直角座標系 EPSG:6669〜6687）をproj4に登録
 const JPR_ZONES: { epsg: string; label: string; lat0: number; lon0: number }[] = [
   { epsg: "EPSG:6669", label: "第1系（長崎・鹿児島（奄美除く））", lat0: 33, lon0: 129.5 },
@@ -247,6 +199,9 @@ function MainScreen() {
   const [previewShowBuildings, setPreviewShowBuildings] = useState<boolean>(true);
   const [previewShowWireframe, setPreviewShowWireframe] = useState<boolean>(true);
   const [previewZScale, setPreviewZScale] = useState<number>(1.0);
+
+  const [terrainExportFormat, setTerrainExportFormat] = useState<ExportFormat>("dae");
+  const [isExportingTerrain, setIsExportingTerrain] = useState<boolean>(false);
 
   const transformCoordinates = (coords: any, sourceProj: string, targetProj: string): any => {
     if (typeof coords[0] === "number" && typeof coords[1] === "number") {
@@ -1246,45 +1201,158 @@ function MainScreen() {
             </button>
           </div>
         )}
-        {activeTab === "terrain" && (
+                {activeTab === "terrain" && (
           <div style={{ display: "flex", flexDirection: "column", gap: "12px", fontSize: "13px" }}>
-            <label style={{ display: "flex", alignItems: "center", gap: "8px", fontWeight: "bold" }}>
+            {/* 1段目: 地形メッシュ出力の有効化 */}
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                fontWeight: "bold",
+                width: "fit-content",
+                cursor: "pointer",
+              }}
+            >
               <input
                 type="checkbox"
                 checked={includeTerrain}
                 onChange={(e) => setIncludeTerrain(e.target.checked)}
+                style={{ width: "auto", margin: 0, cursor: "pointer" }}
               />
-              3Dモデル書き出し時に地形メッシュを含める
+              <span>3Dモデル書き出し時に地形メッシュを含める</span>
             </label>
 
-            <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-              <button
-                type="button"
-                onClick={async () => {
-                  const selected = await open({
-                    multiple: false,
-                    filters: [
-                      { name: "標高データ (DEM XML / GeoJSON)", extensions: ["xml", "geojson", "json"] },
-                    ],
-                  });
-                  if (typeof selected === "string") {
-                    setTerrainFilePath(selected);
-                    // ★ 新しいファイルを選んだ時点で古い地形表示をクリア
-                    setTerrainSummary(null);
-                    setPreviewTerrain(null);
-                  }
+            {/* 2段目: 左側に「標高データ選択」・右側に「地形モデルの出力形式＆保存」を横並び配置 */}
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "12px",
+                alignItems: "center",
+                padding: "8px 10px",
+                backgroundColor: "#f8f9fa",
+                border: "1px solid #ddd",
+                borderRadius: "6px",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const selected = await open({
+                      multiple: false,
+                      filters: [
+                        { name: "標高データ (DEM XML / GeoJSON)", extensions: ["xml", "geojson", "json"] },
+                      ],
+                    });
+                    if (typeof selected === "string") {
+                      setTerrainFilePath(selected);
+                      setTerrainSummary(null);
+                      setPreviewTerrain(null);
+                    }
+                  }}
+                  style={{ whiteSpace: "nowrap", cursor: "pointer" }}
+                >
+                  標高データ (XML / GeoJSON) を選択...
+                </button>
+                <span
+                  style={{
+                    color: "#555",
+                    maxWidth: "220px",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                  title={terrainFilePath || "未選択"}
+                >
+                  {terrainFilePath ? terrainFilePath.split(/[\\/]/).pop() : "未選択"}
+                </span>
+              </div>
+
+              {/* 右側: 地形モデルの出力形式と単体保存ボタン */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  marginLeft: "auto",
+                  flexWrap: "wrap",
                 }}
               >
-                標高データ (XML / GeoJSON) を選択...
-              </button>
-              <span style={{ color: "#555", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {terrainFilePath ? terrainFilePath.split(/[\\/]/).pop() : "未選択"}
-              </span>
+                <label style={{ fontWeight: "bold", fontSize: "13px", whiteSpace: "nowrap" }}>
+                  地形モデルの出力形式:
+                </label>
+                <select
+                  value={terrainExportFormat}
+                  onChange={(e) => setTerrainExportFormat(e.target.value as ExportFormat)}
+                  disabled={!terrainSummary || isExportingTerrain}
+                  style={{ padding: "4px 8px", fontSize: "13px" }}
+                >
+                  <option value="dae">COLLADA (.dae)</option>
+                  <option value="gml">CityGML (.gml)</option>
+                  <option value="ifc">IFC (.ifc)</option>
+                  <option value="obj">Wavefront OBJ (.obj)</option>
+                  <option value="dxf">AutoCAD DXF (.dxf)</option>
+                </select>
+
+                <button
+                  type="button"
+                  disabled={!terrainSummary || isExportingTerrain}
+                  onClick={async () => {
+                    try {
+                      const ext = terrainExportFormat;
+                      const baseName = terrainFilePath
+                        ? extractFileName(terrainFilePath).replace(/\.[^/.]+$/, "")
+                        : "terrain_model";
+
+                      const outPath = await save({
+                        title: "地形3Dモデルを保存",
+                        defaultPath: `${baseName}.${ext}`,
+                        filters: [
+                          {
+                            name: `${ext.toUpperCase()} ファイル`,
+                            extensions: [ext],
+                          },
+                        ],
+                      });
+                      if (!outPath) return;
+
+                      setIsExportingTerrain(true);
+                      const msg = await invoke<string>("export_terrain_model", {
+                        savePath: outPath,
+                        format: terrainExportFormat,
+                        epsg: selectedEpsg,
+                        terrainColor: terrainColor,
+                      });
+                      setStatus(`${msg} (${extractFileName(outPath)})`);
+                      alert(msg);
+                    } catch (err) {
+                      alert(`地形モデル出力エラー: ${err}`);
+                    } finally {
+                      setIsExportingTerrain(false);
+                    }
+                  }}
+                  style={{
+                    padding: "5px 14px",
+                    backgroundColor: !terrainSummary || isExportingTerrain ? "#a5c8a7" : "#2e7d32",
+                    color: "#fff",
+                    border: "none",
+                    borderRadius: "4px",
+                    fontWeight: "bold",
+                    whiteSpace: "nowrap",
+                    cursor: !terrainSummary || isExportingTerrain ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {isExportingTerrain ? "地形を保存中..." : "地形モデルを保存"}
+                </button>
+              </div>
             </div>
 
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "16px", alignItems: "center" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                メッシュ間隔 (m):
+            {/* 3段目: メッシュ間隔・建物範囲切り抜き・地形カラー */}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", alignItems: "center" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", width: "fit-content" }}>
+                <span>メッシュ間隔 (m):</span>
                 <input
                   type="number"
                   min={1}
@@ -1296,13 +1364,22 @@ function MainScreen() {
                 />
               </label>
 
-              <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  width: "fit-content",
+                  cursor: "pointer",
+                }}
+              >
                 <input
                   type="checkbox"
                   checked={clipTerrainToBuildings}
                   onChange={(e) => setClipTerrainToBuildings(e.target.checked)}
+                  style={{ width: "auto", margin: 0, cursor: "pointer" }}
                 />
-                建物範囲（+30m余白）で切り抜く
+                <span>建物範囲（+30m余白）で切り抜く</span>
               </label>
 
               <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
@@ -1321,7 +1398,6 @@ function MainScreen() {
                     position: "relative",
                   }}
                 >
-                  {/* 選択した色で確実に塗りつぶすカラー見本ボックス */}
                   <span
                     style={{
                       display: "inline-block",
@@ -1336,7 +1412,6 @@ function MainScreen() {
                     {terrainColor.toUpperCase()}
                   </span>
 
-                  {/* 透明化して重ねたネイティブのカラーピッカー */}
                   <input
                     type="color"
                     value={terrainColor}
@@ -1355,13 +1430,13 @@ function MainScreen() {
               </div>
             </div>
 
+            {/* 4段目: 地形メッシュ生成ボタン */}
             <div>
               <button
                 type="button"
                 disabled={!terrainFilePath || isBuildingTerrain}
                 onClick={async () => {
                   setIsBuildingTerrain(true);
-                  // ★ 生成開始時に古いプレビューを一旦クリアして混在を防ぐ
                   setPreviewTerrain(null);
                   setPreviewBuildingsStr(null);
                   try {
@@ -1390,85 +1465,137 @@ function MainScreen() {
                     setIsBuildingTerrain(false);
                   }
                 }}
+                style={{
+                  padding: "6px 16px",
+                  cursor: !terrainFilePath || isBuildingTerrain ? "not-allowed" : "pointer",
+                }}
               >
                 {isBuildingTerrain ? "地形メッシュ生成中..." : "地形メッシュを生成"}
               </button>
-
-              {previewTerrain && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "6px" }}>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "14px", alignItems: "center", fontSize: "12px" }}>
-                    <label style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                      <input
-                        type="checkbox"
-                        checked={previewShowBuildings}
-                        onChange={(e) => setPreviewShowBuildings(e.target.checked)}
-                      />
-                      建物を重ねて表示
-                    </label>
-
-                    <label style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                      <input
-                        type="checkbox"
-                        checked={previewShowWireframe}
-                        onChange={(e) => setPreviewShowWireframe(e.target.checked)}
-                      />
-                      メッシュ線を表示
-                    </label>
-
-                    <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                      高さ強調倍率:
-                      <input
-                        type="range"
-                        min={0.5}
-                        max={5.0}
-                        step={0.5}
-                        value={previewZScale}
-                        onChange={(e) => setPreviewZScale(Number(e.target.value))}
-                        style={{ width: "90px", cursor: "pointer" }}
-                      />
-                      <span style={{ fontFamily: "monospace", minWidth: "36px" }}>
-                        {previewZScale.toFixed(1)}x
-                      </span>
-                    </label>
-
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await invoke<{
-                          terrain: TerrainGridData | null;
-                          buildings_geojson: string | null;
-                        }>("get_3d_preview_data");
-                        setPreviewTerrain(res.terrain);
-                        setPreviewBuildingsStr(res.buildings_geojson);
-                      }}
-                      style={{ marginLeft: "auto", padding: "3px 8px", fontSize: "12px" }}
-                    >
-                      プレビュー再読み込み
-                    </button>
-                  </div>
-
-                  <TerrainPreview3D
-                    terrain={previewTerrain}
-                    buildingsGeoJsonStr={previewBuildingsStr}
-                    terrainColor={terrainColor}
-                    showBuildings={previewShowBuildings}
-                    showWireframe={previewShowWireframe}
-                    zExaggeration={previewZScale}
-                    enableLandUseColor={enableLandUseColor}
-                    includeUnassignedLandUse={includeUnassignedLandUse}
-                    landUseRules={landUseRules}
-                  />
-                  <div style={{ fontSize: "11px", color: "#666" }}>
-                    操作方法: 左ドラッグで回転 / ホイールでズーム / 右ドラッグで平行移動
-                  </div>
-                </div>
-              )}
             </div>
 
+            {/* 5段目: 生成結果サマリー */}
             {terrainSummary && (
-              <div style={{ padding: "8px 12px", backgroundColor: "#f4f7f2", border: "1px solid #c5d4be", borderRadius: "4px" }}>
-                <div>生成完了: 格子点数 <strong>{terrainSummary.point_count.toLocaleString()}</strong> 点 / 三角形数 <strong>{terrainSummary.triangle_count.toLocaleString()}</strong> 枚</div>
-                <div>標高範囲: <strong>{terrainSummary.min_elevation.toFixed(2)} m</strong> 〜 <strong>{terrainSummary.max_elevation.toFixed(2)} m</strong></div>
+              <div
+                style={{
+                  padding: "8px 12px",
+                  backgroundColor: "#f4f7f2",
+                  border: "1px solid #c5d4be",
+                  borderRadius: "4px",
+                }}
+              >
+                <div>
+                  生成完了: 格子点数 <strong>{terrainSummary.point_count.toLocaleString()}</strong> 点 / 三角形数{" "}
+                  <strong>{terrainSummary.triangle_count.toLocaleString()}</strong> 枚
+                </div>
+                <div>
+                  標高範囲: <strong>{terrainSummary.min_elevation.toFixed(2)} m</strong> 〜{" "}
+                  <strong>{terrainSummary.max_elevation.toFixed(2)} m</strong>
+                </div>
+              </div>
+            )}
+
+            {/* 6段目: 3Dプレビューと表示コントロール */}
+            {previewTerrain && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "2px" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "16px",
+                    alignItems: "center",
+                    fontSize: "12px",
+                  }}
+                >
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      width: "fit-content",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={previewShowBuildings}
+                      onChange={(e) => setPreviewShowBuildings(e.target.checked)}
+                      style={{ width: "auto", margin: 0, cursor: "pointer" }}
+                    />
+                    <span>建物を重ねて表示</span>
+                  </label>
+
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      width: "fit-content",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={previewShowWireframe}
+                      onChange={(e) => setPreviewShowWireframe(e.target.checked)}
+                      style={{ width: "auto", margin: 0, cursor: "pointer" }}
+                    />
+                    <span>メッシュ線を表示</span>
+                  </label>
+
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      width: "fit-content",
+                    }}
+                  >
+                    <span>高さ強調倍率:</span>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={5.0}
+                      step={0.5}
+                      value={previewZScale}
+                      onChange={(e) => setPreviewZScale(Number(e.target.value))}
+                      style={{ width: "90px", cursor: "pointer" }}
+                    />
+                    <span style={{ fontFamily: "monospace", minWidth: "36px" }}>
+                      {previewZScale.toFixed(1)}x
+                    </span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await invoke<{
+                        terrain: TerrainGridData | null;
+                        buildings_geojson: string | null;
+                      }>("get_3d_preview_data");
+                      setPreviewTerrain(res.terrain);
+                      setPreviewBuildingsStr(res.buildings_geojson);
+                    }}
+                    style={{ marginLeft: "auto", padding: "3px 8px", fontSize: "12px", cursor: "pointer" }}
+                  >
+                    プレビュー再読み込み
+                  </button>
+                </div>
+
+                <TerrainPreview3D
+                  terrain={previewTerrain}
+                  buildingsGeoJsonStr={previewBuildingsStr}
+                  terrainColor={terrainColor}
+                  showBuildings={previewShowBuildings}
+                  showWireframe={previewShowWireframe}
+                  zExaggeration={previewZScale}
+                  enableLandUseColor={enableLandUseColor}
+                  includeUnassignedLandUse={includeUnassignedLandUse}
+                  landUseRules={landUseRules}
+                />
+                <div style={{ fontSize: "11px", color: "#666" }}>
+                  操作方法: 左ドラッグで回転 / ホイールでズーム / 右ドラッグで平行移動
+                </div>
               </div>
             )}
           </div>
