@@ -661,6 +661,7 @@ fn load_building_bbox(app_data_dir: &Path, buffer_m: f64) -> Option<[f64; 4]> {
     }
 }
 
+#[allow(dead_code)]
 pub struct TerrainAndWaterTriangles {
     pub land_tris: Vec<[[f64; 3]; 3]>,
     pub water_tris: Vec<[[f64; 3]; 3]>,
@@ -781,3 +782,348 @@ pub fn load_terrain_triangles(app_data_dir: &Path) -> Result<Option<Vec<[[f64; 3
     }
 }
 
+use std::io::{BufWriter, Write};
+
+/// 生成済みの terrain_grid.json を読み込み、指定された3D形式（dae/gml/ifc/obj/dxf）で地形単体を出力する
+pub fn export_terrain_only_to_3d(
+    app_data_dir: &Path,
+    save_path: &str,
+    format: &str,
+    epsg_code: &str,
+    terrain_color: &str,
+) -> Result<String, String> {
+    let data = load_terrain_and_water_triangles(app_data_dir)?
+        .ok_or_else(|| "地形メッシュが生成されていません。先に「地形メッシュを生成」を実行してください。".to_string())?;
+
+    let land_tris = &data.land_tris;
+    let water_tris = &data.water_tris;
+
+    // 全体のローカル原点オフセット（min_x, min_y）を算出
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    for tri in land_tris.iter().chain(water_tris.iter()) {
+        for v in tri {
+            if v[0] < min_x { min_x = v[0]; }
+            if v[1] < min_y { min_y = v[1]; }
+        }
+    }
+    if !min_x.is_finite() { min_x = 0.0; }
+    if !min_y.is_finite() { min_y = 0.0; }
+
+    let out_path = Path::new(save_path);
+    match format {
+        "dae" => write_terrain_collada(land_tris, water_tris, min_x, min_y, terrain_color, out_path)?,
+        "gml" => write_terrain_citygml(land_tris, water_tris, epsg_code, out_path)?,
+        "ifc" => write_terrain_ifc(land_tris, water_tris, min_x, min_y, terrain_color, out_path)?,
+        "obj" => write_terrain_obj(land_tris, water_tris, min_x, min_y, out_path)?,
+        "dxf" => write_terrain_dxf(land_tris, water_tris, min_x, min_y, out_path)?,
+        _ => return Err(format!("未対応のファイル形式です: {}", format)),
+    }
+
+    Ok(format!(
+        "{} 形式で地形モデルを出力しました（陸地: {} 面 / 水面: {} 面）",
+        format.to_uppercase(),
+        land_tris.len(),
+        water_tris.len()
+    ))
+}
+
+fn parse_hex_rgb(hex: &str) -> [f64; 3] {
+    let c = hex.trim().trim_start_matches('#');
+    if c.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&c[0..2], 16),
+            u8::from_str_radix(&c[2..4], 16),
+            u8::from_str_radix(&c[4..6], 16),
+        ) {
+            return [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0];
+        }
+    }
+    [0.55, 0.62, 0.43]
+}
+
+// --- 1. COLLADA (.dae) ---
+fn write_terrain_collada(
+    land_tris: &[[[f64; 3]; 3]],
+    water_tris: &[[[f64; 3]; 3]],
+    min_x: f64,
+    min_y: f64,
+    terrain_color: &str,
+    out_path: &Path,
+) -> Result<(), String> {
+    let file = fs::File::create(out_path).map_err(|e| format!("COLLADA作成エラー: {}", e))?;
+    let mut w = BufWriter::new(file);
+    let [tr, tg, tb] = parse_hex_rgb(terrain_color);
+
+    writeln!(
+        w,
+        r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://collada.org" version="1.4.1">
+  <asset>
+    <contributor><authoring_tool>3D City Model Tool</authoring_tool><comments>Local Origin Offset: X={:.4}, Y={:.4}, Z=0.0000</comments></contributor>
+    <unit name="meter" meter="1"/><up_axis>Z_UP</up_axis>
+  </asset>
+  <library_effects>
+    <effect id="mat-terrain-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>{:.4} {:.4} {:.4} 1.0</color></diffuse></lambert></technique></profile_COMMON></effect>
+    <effect id="mat-water-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>0.3569 0.6078 0.8353 1.0</color></diffuse></lambert></technique></profile_COMMON></effect>
+  </library_effects>
+  <library_materials>
+    <material id="mat-terrain" name="TerrainMaterial"><instance_effect url="#mat-terrain-fx"/></material>
+    <material id="mat-water" name="WaterMaterial"><instance_effect url="#mat-water-fx"/></material>
+  </library_materials>
+  <library_geometries>"##,
+        min_x, min_y, tr, tg, tb
+    ).map_err(|e| e.to_string())?;
+
+    let write_geom = |w: &mut BufWriter<fs::File>, id: &str, name: &str, mat: &str, tris: &[[[f64; 3]; 3]]| -> Result<(), String> {
+        let v_count = tris.len() * 3;
+        writeln!(
+            w,
+            r##"    <geometry id="{}" name="{}"><mesh><source id="{}-pos"><float_array id="{}-arr" count="{}">"##,
+            id, name, id, id, v_count * 3
+        ).map_err(|e| e.to_string())?;
+        for tri in tris {
+            for v in tri {
+                write!(w, "{:.4} {:.4} {:.4} ", v[0] - min_x, v[1] - min_y, v[2]).map_err(|e| e.to_string())?;
+            }
+        }
+        writeln!(
+            w,
+            r##"</float_array><technique_common><accessor source="#{}-arr" count="{}" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source>
+      <vertices id="{}-vtx"><input semantic="POSITION" source="#{}-pos"/></vertices>
+      <triangles material="{}" count="{}"><input semantic="VERTEX" source="#{}-vtx" offset="0"/><p>"##,
+            id, v_count, id, id, mat, tris.len(), id
+        ).map_err(|e| e.to_string())?;
+        for i in 0..v_count {
+            write!(w, "{} ", i).map_err(|e| e.to_string())?;
+        }
+        writeln!(w, "</p></triangles></mesh></geometry>").map_err(|e| e.to_string())
+    };
+
+    if !land_tris.is_empty() {
+        write_geom(&mut w, "geom-terrain", "Terrain", "mat-terrain", land_tris)?;
+    }
+    if !water_tris.is_empty() {
+        write_geom(&mut w, "geom-water", "Water", "mat-water", water_tris)?;
+    }
+
+    writeln!(w, "  </library_geometries>\n  <library_visual_scenes>\n    <visual_scene id=\"Scene\" name=\"Scene\">").map_err(|e| e.to_string())?;
+    if !land_tris.is_empty() {
+        writeln!(w, r##"      <node id="node-terrain" name="Terrain" type="NODE"><instance_geometry url="#geom-terrain"><bind_material><technique_common><instance_material symbol="mat-terrain" target="#mat-terrain"/></technique_common></bind_material></instance_geometry></node>"##).map_err(|e| e.to_string())?;
+    }
+    if !water_tris.is_empty() {
+        writeln!(w, r##"      <node id="node-water" name="Water" type="NODE"><instance_geometry url="#geom-water"><bind_material><technique_common><instance_material symbol="mat-water" target="#mat-water"/></technique_common></bind_material></instance_geometry></node>"##).map_err(|e| e.to_string())?;
+    }
+    writeln!(w, "    </visual_scene>\n  </library_visual_scenes>\n  <scene><instance_visual_scene url=\"#Scene\"/></scene>\n</COLLADA>").map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+// --- 2. CityGML (.gml) ---
+fn write_terrain_citygml(
+    land_tris: &[[[f64; 3]; 3]],
+    water_tris: &[[[f64; 3]; 3]],
+    epsg_code: &str,
+    out_path: &Path,
+) -> Result<(), String> {
+    let file = fs::File::create(out_path).map_err(|e| format!("CityGML作成エラー: {}", e))?;
+    let mut w = BufWriter::new(file);
+    let epsg_num = epsg_code.trim_start_matches("EPSG:");
+
+    writeln!(
+        w,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<core:CityModel xmlns:core="http://opengis.net" xmlns:dem="http://opengis.net" xmlns:wtr="http://opengis.net" xmlns:gml="http://opengis.net">
+  <gml:name>3D Terrain Model</gml:name>
+  <gml:boundedBy><gml:Envelope srsName="urn:ogc:def:crs:EPSG::{}" srsDimension="3"/></gml:boundedBy>"#,
+        epsg_num
+    ).map_err(|e| e.to_string())?;
+
+    if !land_tris.is_empty() {
+        writeln!(w, r#"  <core:cityObjectMember><dem:ReliefFeature gml:id="terrain_relief"><gml:name>Terrain</gml:name><dem:lod>1</dem:lod><dem:reliefComponent><dem:TINRelief gml:id="terrain_tin"><dem:lod>1</dem:lod><dem:tin><gml:TriangulatedSurface><gml:trianglePatches>"#).map_err(|e| e.to_string())?;
+        for tri in land_tris {
+            writeln!(
+                w,
+                "    <gml:Triangle><gml:exterior><gml:LinearRing><gml:posList srsDimension=\"3\">{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}</gml:posList></gml:LinearRing></gml:exterior></gml:Triangle>",
+                tri[0][0], tri[0][1], tri[0][2], tri[1][0], tri[1][1], tri[1][2], tri[2][0], tri[2][1], tri[2][2], tri[0][0], tri[0][1], tri[0][2]
+            ).map_err(|e| e.to_string())?;
+        }
+        writeln!(w, "  </gml:trianglePatches></gml:TriangulatedSurface></dem:tin></dem:TINRelief></dem:reliefComponent></dem:ReliefFeature></core:cityObjectMember>").map_err(|e| e.to_string())?;
+    }
+
+    if !water_tris.is_empty() {
+        writeln!(w, r#"  <core:cityObjectMember><wtr:WaterBody gml:id="water_body"><gml:name>Water</gml:name><wtr:lod1MultiSurface><gml:MultiSurface>"#).map_err(|e| e.to_string())?;
+        for (i, tri) in water_tris.iter().enumerate() {
+            writeln!(
+                w,
+                "    <gml:surfaceMember><gml:Polygon gml:id=\"water_poly_{}\"><gml:exterior><gml:LinearRing><gml:posList srsDimension=\"3\">{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}</gml:posList></gml:LinearRing></gml:exterior></gml:Polygon></gml:surfaceMember>",
+                i, tri[0][0], tri[0][1], tri[0][2], tri[1][0], tri[1][1], tri[1][2], tri[2][0], tri[2][1], tri[2][2], tri[0][0], tri[0][1], tri[0][2]
+            ).map_err(|e| e.to_string())?;
+        }
+        writeln!(w, "  </gml:MultiSurface></wtr:lod1MultiSurface></wtr:WaterBody></core:cityObjectMember>").map_err(|e| e.to_string())?;
+    }
+
+    writeln!(w, "</core:CityModel>").map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+// --- 3. IFC (.ifc) ---
+fn write_terrain_ifc(
+    land_tris: &[[[f64; 3]; 3]],
+    water_tris: &[[[f64; 3]; 3]],
+    min_x: f64,
+    min_y: f64,
+    terrain_color: &str,
+    out_path: &Path,
+) -> Result<(), String> {
+    let file = fs::File::create(out_path).map_err(|e| format!("IFC作成エラー: {}", e))?;
+    let mut w = BufWriter::new(file);
+    let [tr, tg, tb] = parse_hex_rgb(terrain_color);
+
+    writeln!(
+        w,
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n\
+FILE_NAME('terrain_model.ifc','2026-01-01T00:00:00',(''),(''),'3D City Model Tool','3D City Model Tool','');\n\
+FILE_SCHEMA(('IFC2X3'));\nENDSEC;\nDATA;\n\
+#1=IFCPERSON($,$,'User',$,$,$,$,$);\n\
+#2=IFCORGANIZATION($,'Organization',$,$,$);\n\
+#3=IFCPERSONANDORGANIZATION(#1,#2,$);\n\
+#4=IFCAPPLICATION(#2,'1.0','3D City Model Tool','3DCityModelTool');\n
+#5=IFCOWNERHISTORY(#3,#4,$,.ADDED.,$,#3,#4,0);\n
+#6=IFCDIRECTION((1.,0.,0.));\n
+#7=IFCDIRECTION((0.,1.,0.));\n
+#8=IFCDIRECTION((0.,0.,1.));\n
+#9=IFCCARTESIANPOINT((0.,0.,0.));\n
+#10=IFCAXIS2PLACEMENT3D(#9,#8,#6);\n
+#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#10,$);\n
+#12=IFCSIUNIT(,.LENGTHUNIT.,$,.METRE.);\n
+#13=IFCSIUNIT(,.AREAUNIT.,$,.SQUARE_METRE.);\n
+#14=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);\n
+#15=IFCUNITASSIGNMENT((#12,#13,#14));\n
+#16=IFCPROJECT('0000000000000000000001',#5,'TerrainModel',$,$,$,$,(#11),#15);\n
+#17=IFCLOCALPLACEMENT($,#10);\n
+#18=IFCSITE('0000000000000000000002',#5,'Site',$,$,#17,$,$,.ELEMENT.,$,$,$,$,$);\n
+#20=IFCRELAGGREGATES('0000000000000000000004',#5,$,$,#16,(#18));"
+).map_err(|e| e.to_string())?;
+let mut eid: usize = 100;
+let mut site_elements = Vec::new();
+let mut write_surface_proxy = |name: &str, guid: &str, rgb: [f64; 3], tris: &[[[f64; 3]; 3]]| -> Result<(), String> {
+let col_id = eid; eid += 1;
+writeln!(w, "#{}=IFCCOLOURRGB('{}',{:.4},{:.4},{:.4});", col_id, name, rgb[0], rgb[1], rgb[2]).map_err(|e| e.to_string())?;
+let shd_id = eid; eid += 1;
+writeln!(w, "#{}=IFCSURFACESTYLESHADING(#{});", shd_id, col_id).map_err(|e| e.to_string())?;
+let sst_id = eid; eid += 1;
+writeln!(w, "#{}=IFCSURFACESTYLE('{}',.BOTH.,(#{}));", sst_id, name, shd_id).map_err(|e| e.to_string())?;
+let psa_id = eid; eid += 1;
+writeln!(w, "#{}=IFCPRESENTATIONSTYLEASSIGNMENT((#{}));", psa_id, sst_id).map_err(|e| e.to_string())?;
+let mut face_ids = Vec::with_capacity(tris.len());
+for tri in tris {
+let mut pt_ids = [0usize; 3];
+for (k, v) in tri.iter().enumerate() {
+let p_id = eid; eid += 1;
+writeln!(w, "#{}=IFCCARTESIANPOINT(({:.4},{:.4},{:.4}));", p_id, v[0] - min_x, v[1] - min_y, v[2]).map_err(|e| e.to_string())?;
+pt_ids[k] = p_id;
+}
+let poly_id = eid; eid += 1;
+writeln!(w, "#{}=IFCPOLYLOOP((#{},#{},#{}));", poly_id, pt_ids[0], pt_ids[1], pt_ids[2]).map_err(|e| e.to_string())?;
+let bnd_id = eid; eid += 1;
+writeln!(w, "#{}=IFCFACEOUTERBOUND(#{},.T.);", bnd_id, poly_id).map_err(|e| e.to_string())?;
+let f_id = eid; eid += 1;
+writeln!(w, "#{}=IFCFACE((#{}));", f_id, bnd_id).map_err(|e| e.to_string())?;
+face_ids.push(format!("#{}", f_id));
+}
+let shell_id = eid; eid += 1;
+writeln!(w, "#{}=IFCOPENSHELL(({}));", shell_id, face_ids.join(",")).map_err(|e| e.to_string())?;
+let sbsm_id = eid; eid += 1;
+writeln!(w, "#{}=IFCSHELLBASEDSURFACEMODEL((#{}));", sbsm_id, shell_id).map_err(|e| e.to_string())?;
+let sty_id = eid; eid += 1;
+writeln!(w, "#{}=IFCSTYLEDITEM(#{},(#{}),$);", sty_id, sbsm_id, psa_id).map_err(|e| e.to_string())?;
+let rep_id = eid; eid += 1;
+writeln!(w, "#{}=IFCSHAPEREPRESENTATION(#11,'Body','SurfaceModel',(#{}));", rep_id, sbsm_id).map_err(|e| e.to_string())?;
+let pds_id = eid; eid += 1;
+writeln!(w, "#{}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{}));", pds_id, rep_id).map_err(|e| e.to_string())?;
+let prx_id = eid; eid += 1;
+writeln!(w, "#{}=IFCBUILDINGELEMENTPROXY('{}',#5,'{}',$,$,#17,#{},$,.ELEMENT.);", prx_id, guid, name, pds_id).map_err(|e| e.to_string())?;
+site_elements.push(format!("#{}", prx_id));
+Ok(())
+};
+if !land_tris.is_empty() {
+write_surface_proxy("Terrain", "0000000000000000000010", [tr, tg, tb], land_tris)?;
+}
+if !water_tris.is_empty() {
+write_surface_proxy("Water", "0000000000000000000011", [0.3569, 0.6078, 0.8353], water_tris)?;
+}
+writeln!(
+w,
+"#{}=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000006',#5,$,$,({}),#18);\nENDSEC;\nEND-ISO-10303-21;",
+eid,
+site_elements.join(",")
+).map_err(|e| e.to_string())?;
+w.flush().map_err(|e| e.to_string())
+}
+// --- 4. Wavefront OBJ (.obj) ---
+fn write_terrain_obj(
+land_tris: &[[[f64; 3]; 3]],
+water_tris: &[[[f64; 3]; 3]],
+min_x: f64,
+min_y: f64,
+out_path: &Path,
+) -> Result<(), String> {
+let file = fs::File::create(out_path).map_err(|e| format!("OBJ作成エラー: {}", e))?;
+let mut w = BufWriter::new(file);
+writeln!(w, "# 3D Terrain Model - Local Origin Offset: X={:.4}, Y={:.4}, Z=0.0000", min_x, min_y).map_err(|e| e.to_string())?;
+let mut v_idx = 1usize;
+if !land_tris.is_empty() {
+writeln!(w, "\ng Terrain\no Terrain").map_err(|e| e.to_string())?;
+for tri in land_tris {
+for v in tri {
+writeln!(w, "v {:.4} {:.4} {:.4}", v[0] - min_x, v[1] - min_y, v[2]).map_err(|e| e.to_string())?;
+}
+writeln!(w, "f {} {} {}", v_idx, v_idx + 1, v_idx + 2).map_err(|e| e.to_string())?;
+v_idx += 3;
+}
+}
+if !water_tris.is_empty() {
+writeln!(w, "\ng Water\no Water").map_err(|e| e.to_string())?;
+for tri in water_tris {
+for v in tri {
+writeln!(w, "v {:.4} {:.4} {:.4}", v[0] - min_x, v[1] - min_y, v[2]).map_err(|e| e.to_string())?;
+}
+writeln!(w, "f {} {} {}", v_idx, v_idx + 1, v_idx + 2).map_err(|e| e.to_string())?;
+v_idx += 3;
+}
+}
+w.flush().map_err(|e| e.to_string())
+}
+// --- 5. AutoCAD DXF (.dxf) ---
+fn write_terrain_dxf(
+land_tris: &[[[f64; 3]; 3]],
+water_tris: &[[[f64; 3]; 3]],
+min_x: f64,
+min_y: f64,
+out_path: &Path,
+) -> Result<(), String> {
+let file = fs::File::create(out_path).map_err(|e| format!("DXF作成エラー: {}", e))?;
+let mut w = BufWriter::new(file);
+writeln!(w, "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES").map_err(|e| e.to_string())?;
+let mut write_faces = |layer: &str, color: i32, tris: &[[[f64; 3]; 3]]| -> Result<(), String> {
+for tri in tris {
+let p0 = [tri[0][0] - min_x, tri[0][1] - min_y, tri[0][2]];
+let p1 = [tri[1][0] - min_x, tri[1][1] - min_y, tri[1][2]];
+let p2 = [tri[2][0] - min_x, tri[2][1] - min_y, tri[2][2]];
+writeln!(
+w,
+"0\n3DFACE\n8\n{}\n62\n{}\n10\n{:.4}\n20\n{:.4}\n30\n{:.4}\n11\n{:.4}\n21\n{:.4}\n31\n{:.4}\n12\n{:.4}\n22\n{:.4}\n32\n{:.4}\n13\n{:.4}\n23\n{:.4}\n33\n{:.4}",
+layer, color, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p2[0], p2[1], p2[2]
+).map_err(|e| e.to_string())?;
+}
+Ok(())
+};
+if !land_tris.is_empty() {
+write_faces("TERRAIN", 3, land_tris)?;
+}
+if !water_tris.is_empty() {
+write_faces("WATER", 150, water_tris)?;
+}
+writeln!(w, "0\nENDSEC\n0\nEOF").map_err(|e| e.to_string())?;
+w.flush().map_err(|e| e.to_string())
+}

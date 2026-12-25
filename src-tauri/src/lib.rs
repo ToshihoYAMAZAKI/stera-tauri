@@ -88,6 +88,8 @@ fn export_3d_model(
     enable_land_use_color: Option<bool>,
     include_unassigned_land_use: Option<bool>,
     land_use_rules: Option<Vec<LandUseRule>>,
+    include_terrain: Option<bool>,
+    terrain_color: Option<String>,
 ) -> Result<String, String> {
     let app_data_dir = app
         .path()
@@ -104,6 +106,8 @@ fn export_3d_model(
             let use_lu_color = enable_land_use_color.unwrap_or(false);
             let include_unassigned = include_unassigned_land_use.unwrap_or(true);
             let rules = land_use_rules.unwrap_or_default();
+            let use_terrain = include_terrain.unwrap_or(false);
+            let t_color = terrain_color.unwrap_or_else(|| "#8c9e6e".to_string());
 
             sloped_roof_exporter::export_sloped_roof_3d(
                 &app_data_dir,
@@ -115,6 +119,8 @@ fn export_3d_model(
                 use_lu_color,
                 include_unassigned,
                 &rules,
+                use_terrain,
+                &t_color,
             )
         }
         "obj" | "dxf" => {
@@ -123,11 +129,18 @@ fn export_3d_model(
             if !tri_file.exists() {
                 return Err(
                     "三角メッシュ分割済みのファイルが見つかりません。先に「全てを三角メッシュに分割」を実行してください。"
-                    .to_string(),
+                        .to_string(),
                 );
             }
-            // OBJ / DXF の実際の3D書き出しを実行
-            mesh_exporter::export_triangles_to_3d(&tri_file, &save_path, &format)
+            let use_terrain = include_terrain.unwrap_or(false);
+            // OBJ / DXF の実際の3D書き出しを実行（地形統合対応）
+            mesh_exporter::export_triangles_to_3d(
+                &tri_file,
+                &app_data_dir,
+                &save_path,
+                &format,
+                use_terrain,
+            )
         }
         _ => return Err(format!("未対応のファイル形式です: {}", format)),
     }
@@ -193,6 +206,139 @@ fn clear_working_files(app_handle: tauri::AppHandle) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct PreviewSceneData {
+    pub terrain: Option<terrain_builder::TerrainGridData>,
+    pub buildings_geojson: Option<String>,
+}
+
+#[tauri::command]
+fn export_terrain_model(
+    app_handle: tauri::AppHandle,
+    save_path: String,
+    format: String,
+    epsg: Option<String>,
+    terrain_color: Option<String>,
+) -> Result<String, String> {
+    let app_data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("data");
+    let epsg_code = epsg.unwrap_or_else(|| "EPSG:6675".to_string());
+    let color = terrain_color.unwrap_or_else(|| "#8c9e6e".to_string());
+
+    terrain_builder::export_terrain_only_to_3d(
+        &app_data_dir,
+        &save_path,
+        &format,
+        &epsg_code,
+        &color,
+    )
+}
+
+fn append_geojson_features(
+    path: &std::path::Path,
+    building_type: &str,
+    _terrain: Option<&terrain_builder::TerrainGridData>,
+    features: &mut Vec<geojson::Feature>,
+) {
+    let Ok(content) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(geojson::GeoJson::FeatureCollection(collection)) =
+        content.parse::<geojson::GeoJson>()
+    else {
+        return;
+    };
+
+    features.extend(collection.features.into_iter().map(|mut feature| {
+        let properties = feature.properties.get_or_insert_with(serde_json::Map::new);
+        properties
+            .entry("building_type".to_string())
+            .or_insert_with(|| serde_json::Value::String(building_type.to_string()));
+        feature
+    }));
+}
+
+fn find_latest_data_file(data_dir: &std::path::Path, suffix: &str) -> Option<PathBuf> {
+    fs::read_dir(data_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.ends_with(suffix))
+                    .unwrap_or(false)
+        })
+        .max_by_key(|path| {
+            path.metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        })
+}
+
+#[tauri::command]
+fn get_3d_preview_data(app_handle: tauri::AppHandle) -> Result<PreviewSceneData, String> {
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("data");
+
+    // 1. 地形グリッド読み込み
+    let terrain = terrain_builder::load_terrain_grid(&data_dir)?;
+
+    // 2. 建物データの結合（三角メッシュルートなら all_triangles.geojson、そうでなければ普通+堅ろう+無壁舎を結合）
+    let mut merged_features: Vec<geojson::Feature> = Vec::new();
+    let tri_path = data_dir.join("all_triangles.geojson");
+
+    if tri_path.exists() {
+        if let Ok(content) = fs::read_to_string(&tri_path) {
+            if let Ok(geojson::GeoJson::FeatureCollection(fc)) = content.parse::<geojson::GeoJson>() {
+                merged_features.extend(fc.features);
+            }
+        }
+    } else {
+        // 普通建物（四角形分割済みがあれば優先、無ければ分割前の *_futsu.geojson）
+        let quads_path = data_dir.join("futsu_quads.geojson");
+        if quads_path.exists() {
+            append_geojson_features(&quads_path, "普通建物", terrain.as_ref(), &mut merged_features);
+        } else if let Some(futsu_path) = find_latest_data_file(&data_dir, "_futsu.geojson") {
+            append_geojson_features(&futsu_path, "普通建物", terrain.as_ref(), &mut merged_features);
+        }
+
+        // 堅ろう建物 (*_kenrou.geojson)
+        if let Some(kenrou_path) = find_latest_data_file(&data_dir, "_kenrou.geojson") {
+            append_geojson_features(&kenrou_path, "堅ろう建物", terrain.as_ref(), &mut merged_features);
+        }
+
+        // 無壁舎 (*_muhekisha.geojson)
+        if let Some(muhekisha_path) = find_latest_data_file(&data_dir, "_muhekisha.geojson") {
+            append_geojson_features(&muhekisha_path, "無壁舎", terrain.as_ref(), &mut merged_features);
+        }
+    }
+
+    let buildings_geojson = if merged_features.is_empty() {
+        None
+    } else {
+        let fc = geojson::FeatureCollection {
+            bbox: None,
+            features: merged_features,
+            foreign_members: None,
+        };
+        serde_json::to_string(&geojson::GeoJson::FeatureCollection(fc)).ok()
+    };
+
+    Ok(PreviewSceneData {
+        terrain,
+        buildings_geojson,
+    })
 }
 
 // --- React (TypeScript) から呼び出すための Tauri コマンド ---
@@ -312,6 +458,8 @@ pub fn run() {
             export_3d_model,
             clear_working_files,
             generate_terrain_mesh,
+            get_3d_preview_data,
+            export_terrain_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
